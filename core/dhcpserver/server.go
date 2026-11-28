@@ -293,9 +293,11 @@ func (s *Server) serveAndLogDHCPv4(c net.PacketConn, payload []byte, addr net.Ad
 	// In any case we must not panic while serving requests
 	defer func() {
 		if x := recover(); x != nil {
-			s.logger.Info().Msgf("Caught panic while serving a DHCP request from %s", addr.String())
-			s.logger.Info().Msgf("\t%v", x)
-			s.logger.Info().Msgf("%s", debug.Stack())
+			// a panic is a bug that left the request unanswered, so log it
+			// as an error: it must show at the warn and error levels too
+			s.logger.Error().Msgf("Caught panic while serving a DHCP request from %s", addr.String())
+			s.logger.Error().Msgf("\t%v", x)
+			s.logger.Error().Msgf("%s", debug.Stack())
 		}
 	}()
 

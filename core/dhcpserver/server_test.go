@@ -1,16 +1,64 @@
 package dhcpserver
 
 import (
+	"bufio"
+	"bytes"
 	"context"
+	"encoding/json"
 	"net"
 	"testing"
 
 	"github.com/insomniacslk/dhcp/dhcpv4"
 	"github.com/nextdhcp/nextdhcp/core/socket"
+	"github.com/nextdhcp/nextdhcp/plugin"
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+// TestServeLogsPanic checks that a handler that panics doesn't crash the
+// server, and that the panic is logged as an error, so that it shows at
+// every log level the log directive sets but fatal.
+func TestServeLogsPanic(t *testing.T) {
+	var buf bytes.Buffer
+
+	srv := &Server{
+		IP:     net.IP{10, 0, 0, 1},
+		logger: zerolog.New(&buf).Level(zerolog.ErrorLevel),
+		chain: plugin.HandlerFunc(func(context.Context, *dhcpv4.DHCPv4, *dhcpv4.DHCPv4) error {
+			panic("handler failed")
+		}),
+	}
+
+	discover, err := dhcpv4.NewDiscovery(net.HardwareAddr{0x00, 0xaa, 0xbb, 0xcc, 0xdd, 0xee})
+	require.NoError(t, err)
+
+	srv.dhcpWg.Add(1)
+	require.NotPanics(t, func() {
+		srv.serveAndLogDHCPv4(nil, discover.ToBytes(), &net.UDPAddr{IP: net.IPv4zero, Port: dhcpv4.ClientPort})
+	})
+
+	var messages []string
+
+	scanner := bufio.NewScanner(&buf)
+	scanner.Buffer(nil, 1<<20) // the stack is logged as one message
+	for scanner.Scan() {
+		var m struct {
+			Level   string `json:"level"`
+			Message string `json:"message"`
+		}
+		require.NoError(t, json.Unmarshal(scanner.Bytes(), &m), scanner.Text())
+		assert.Equal(t, "error", m.Level, m.Message)
+
+		messages = append(messages, m.Message)
+	}
+	require.NoError(t, scanner.Err())
+
+	require.Len(t, messages, 3)
+	assert.Equal(t, "Caught panic while serving a DHCP request from 0.0.0.0:68", messages[0])
+	assert.Equal(t, "\thandler failed", messages[1])
+	assert.Contains(t, messages[2], "TestServeLogsPanic")
+}
 
 // TestUpdateConnectionAddresses checks where responses to clients on the
 // served subnet are sent, as RFC 2131 section 4.1 says.
