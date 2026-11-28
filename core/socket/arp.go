@@ -40,7 +40,9 @@ var (
 // ip, uses it. If none does within about a second, ProbeARP reports that no
 // device uses ip, so a device that doesn't answer ARP requests, for example
 // while it's asleep, counts as not using it. ARP only reaches devices on the
-// same network segment as iface.
+// same network segment as iface. This host uses ip if it is srcIP or another
+// address of iface: ProbeARP reports that without asking, as a host doesn't
+// answer its own ARP requests.
 //
 // ProbeARP fails, instead of reporting that no device uses ip, if it can't
 // send the requests or read the answers, or if ctx is done before it
@@ -49,6 +51,10 @@ func ProbeARP(ctx context.Context, iface *net.Interface, srcIP, ip net.IP) (bool
 	request, err := arpRequest(iface.HardwareAddr, srcIP, ip)
 	if err != nil {
 		return false, err
+	}
+
+	if usedByHost(iface, srcIP, ip) {
+		return true, nil
 	}
 
 	conn, err := arpListenPacket(iface)
@@ -72,10 +78,10 @@ func ProbeARP(ctx context.Context, iface *net.Interface, srcIP, ip net.IP) (bool
 		}
 
 		for {
-			// The socket also reads the requests sent from iface, ours
-			// included, and ARP packets of other addresses, whose sender
-			// address differs. Packets that iface sends from ip itself show
-			// that this host uses it.
+			// The socket also reads the ARP packets of other addresses,
+			// whose sender address differs, and those that other sockets
+			// of this host send from iface, but not the requests it sends
+			// itself.
 			n, _, err := conn.ReadFrom(buf)
 			if sender, ok := arpSender(buf[:n]); ok && sender.Equal(ip) {
 				return true, nil
@@ -92,6 +98,29 @@ func ProbeARP(ctx context.Context, iface *net.Interface, srcIP, ip net.IP) (bool
 	}
 
 	return false, ctx.Err()
+}
+
+// usedByHost reports whether ip is an address of this host on iface: srcIP,
+// which ARP requests are sent from, or another address assigned to iface. No
+// ARP request shows that: the socket that sends a request doesn't read it,
+// and the host doesn't answer it. Addresses that can't be listed don't count.
+func usedByHost(iface *net.Interface, srcIP, ip net.IP) bool {
+	if srcIP.Equal(ip) {
+		return true
+	}
+
+	addrs, err := iface.Addrs()
+	if err != nil {
+		return false
+	}
+
+	for _, a := range addrs {
+		if ipNet, ok := a.(*net.IPNet); ok && ipNet.IP.Equal(ip) {
+			return true
+		}
+	}
+
+	return false
 }
 
 // arpRequest returns an Ethernet frame for all hosts with an ARP request for

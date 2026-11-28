@@ -290,6 +290,17 @@ func TestProbeARP(t *testing.T) {
 		assert.ErrorIs(t, err, context.Canceled)
 	})
 
+	t.Run("own address", func(t *testing.T) {
+		// this host uses the address it asks from, which no ARP request
+		// shows: it doesn't answer its own requests
+		opened := stubARPListener(t, &fakeARPConn{}, nil)
+
+		used, err := ProbeARP(ctx, iface, serverIP, serverIP)
+		require.NoError(t, err)
+		assert.True(t, used)
+		assert.Empty(t, *opened)
+	})
+
 	t.Run("not IPv4", func(t *testing.T) {
 		opened := stubARPListener(t, &fakeARPConn{}, nil)
 
@@ -319,4 +330,37 @@ func (c *cancelingARPConn) WriteTo(b []byte, addr net.Addr) (int, error) {
 	}
 
 	return n, err
+}
+
+// TestUsedByHost checks that every address of an interface counts as used by
+// this host, not only the one that ARP requests are sent from.
+func TestUsedByHost(t *testing.T) {
+	// addresses that are reserved for documentation, so no interface has them
+	src, unassigned := net.ParseIP("192.0.2.1"), net.ParseIP("192.0.2.2")
+
+	assert.True(t, usedByHost(&net.Interface{Name: "eth0"}, src, src))
+	assert.False(t, usedByHost(&net.Interface{Name: "eth0"}, src, unassigned))
+
+	// an address of an interface of this host, like the loopback address
+	ifaces, err := net.Interfaces()
+	require.NoError(t, err)
+
+	for _, iface := range ifaces {
+		addrs, err := iface.Addrs()
+		require.NoError(t, err)
+
+		for _, a := range addrs {
+			ipNet, ok := a.(*net.IPNet)
+			if !ok || ipNet.IP.To4() == nil {
+				continue
+			}
+
+			assert.True(t, usedByHost(&iface, src, ipNet.IP), "%s on %s", ipNet.IP, iface.Name)
+			assert.False(t, usedByHost(&iface, src, unassigned), "%s on %s", unassigned, iface.Name)
+
+			return
+		}
+	}
+
+	t.Skip("no interface has an IPv4 address")
 }
