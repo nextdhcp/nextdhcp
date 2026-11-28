@@ -199,4 +199,8 @@ func TestAdaptErrors(t *testing.T) {
 			assert.Error(t, err)
 		})
 	}
+
+	// the parser's error for an empty file doesn't say what is wrong
+	_, _, err := adapt(t, "")
+	assert.EqualError(t, err, "Dhcpfile is empty")
 }

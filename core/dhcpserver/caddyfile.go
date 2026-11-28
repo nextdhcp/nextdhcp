@@ -34,6 +34,11 @@ func (Adapter) Adapt(body []byte, options map[string]any) ([]byte, []caddyconfig
 		filename = DefaultConfigFile
 	}
 
+	// The parser fails to read an empty file, with a bare "EOF"
+	if len(body) == 0 {
+		return nil, nil, fmt.Errorf("%s is empty", filename)
+	}
+
 	serverBlocks, err := caddyfile.Parse(filename, body)
 	if err != nil {
 		return nil, nil, err
