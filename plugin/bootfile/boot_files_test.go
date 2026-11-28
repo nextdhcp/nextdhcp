@@ -8,7 +8,6 @@ import (
 	"github.com/insomniacslk/dhcp/dhcpv4"
 	"github.com/insomniacslk/dhcp/iana"
 	"github.com/nextdhcp/nextdhcp/plugin/test"
-	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -34,7 +33,6 @@ func TestBootfileServeDHCP(t *testing.T) {
 			nextCalled := false
 			p := &Plugin{
 				Bootfile: map[BootMode]string{BIOS: "pxelinux.0", UEFI: "bootx64.efi"},
-				L:        zerolog.Nop(),
 				Next: test.HandlerFunc(func(context.Context, *dhcpv4.DHCPv4, *dhcpv4.DHCPv4) error {
 					nextCalled = true
 					return nil

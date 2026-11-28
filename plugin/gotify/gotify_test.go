@@ -13,7 +13,6 @@ import (
 	"github.com/nextdhcp/nextdhcp/core/dhcpserver"
 	"github.com/nextdhcp/nextdhcp/core/matcher"
 	"github.com/nextdhcp/nextdhcp/plugin/test"
-	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -167,7 +166,6 @@ func TestGotifyServeDHCP(t *testing.T) {
 				token:   "some-token-4",
 			},
 		},
-		l:    zerolog.Nop(),
 		next: test.ErrorHandler,
 	}
 
@@ -214,7 +212,6 @@ func TestGotifyNoResponse(t *testing.T) {
 				token: "some-token",
 			},
 		},
-		l: zerolog.Nop(),
 		next: test.HandlerFunc(func(context.Context, *dhcpv4.DHCPv4, *dhcpv4.DHCPv4) error {
 			return dhcpserver.ErrNoResponse
 		}),

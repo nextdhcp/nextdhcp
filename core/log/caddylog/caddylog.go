@@ -60,17 +60,12 @@ func (c *Core) Provision(caddy.Context) error {
 
 // Enabled implements zapcore.Core.
 func (c *Core) Enabled(level zapcore.Level) bool {
-	l := zerologLevel(level)
-
-	return l >= c.logger.GetLevel() && l >= zerolog.GlobalLevel()
+	return zerologLevel(level) >= c.logger.GetLevel()
 }
 
 // With implements zapcore.Core.
 func (c *Core) With(fields []zapcore.Field) zapcore.Core {
-	return &Core{
-		Level:  c.Level,
-		logger: c.logger.With().Fields(fieldMap(fields)).Logger(),
-	}
+	return &Core{logger: c.logger.With().Fields(fieldMap(fields)).Logger()}
 }
 
 // Check implements zapcore.Core.

@@ -26,10 +26,7 @@ func idOf(cli lease.Client) lease.ClientID {
 // NewDatabase creates a new database that uses store for persistence. It
 // discards the errors it logs until a logger is set with SetLogger.
 func NewDatabase(store LeaseStorage) *Database {
-	return &Database{
-		store: store,
-		l:     zerolog.Nop(),
-	}
+	return &Database{store: store}
 }
 
 // SetLogger sets the logger that db logs errors to.
