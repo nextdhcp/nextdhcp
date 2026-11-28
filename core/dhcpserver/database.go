@@ -35,5 +35,8 @@ func (s *Server) openDatabase() error {
 	s.store = store
 	s.Database = db
 
-	return nil
+	// A server only offers and leases addresses that are available (RFC
+	// 2131, sections 3.1 and 4.3.1). Its own address isn't: the server uses
+	// it itself.
+	return db.Exclude(s.IP, "it is the address of the server")
 }

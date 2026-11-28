@@ -27,6 +27,11 @@ var (
 	// ErrNoHardwareAddress indicates that the client has no hardware
 	// address, which lease databases identify clients by
 	ErrNoHardwareAddress = errors.New("client has no hardware address")
+
+	// ErrAddressExcluded indicates that the IP address is excluded from
+	// the addresses that clients get, for example because the server uses
+	// it itself
+	ErrAddressExcluded = errors.New("IP is not available to clients")
 )
 
 // Database describes a lease database interface

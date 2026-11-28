@@ -3,6 +3,7 @@ package storage
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"time"
 
@@ -13,9 +14,10 @@ import (
 
 // Database implements lease.Database
 type Database struct {
-	store  LeaseStorage
-	l      zerolog.Logger
-	static staticReservations
+	store    LeaseStorage
+	l        zerolog.Logger
+	static   staticReservations
+	excluded exclusions
 }
 
 // idOf returns the ID that storages identify cli by.
@@ -105,9 +107,9 @@ func (db *Database) ReservedAddresses(ctx context.Context) (lease.ReservedAddres
 }
 
 // addressHandler reserves, leases and releases one IP address: Database
-// decides once how to handle an address, and then calls its handler, a
-// staticAddress for a statically reserved address and a storedAddress for
-// any other.
+// decides once how to handle an address, and then calls its handler, an
+// excludedAddress for an excluded address, a staticAddress for a statically
+// reserved address and a storedAddress for any other.
 type addressHandler interface {
 	reserve(ctx context.Context, cli lease.Client) error
 	leaseTo(ctx context.Context, cli lease.Client, leaseTime time.Duration, renew bool) (time.Duration, error)
@@ -118,6 +120,11 @@ type addressHandler interface {
 
 // address returns the handler of ip.
 func (db *Database) address(ip net.IP) addressHandler {
+	if reason, ok := db.excluded.get(ip); ok {
+		// storages store addresses in their 4 byte form
+		return &excludedAddress{storedAddress: storedAddress{db: db, ip: ip.To4()}, reason: reason}
+	}
+
 	if r, ok := db.static.get(ip); ok {
 		return &staticAddress{db: db, r: r}
 	}
@@ -197,8 +204,33 @@ func declinedID(ip net.IP) lease.ClientID {
 	return lease.ClientID("declined " + ip.String())
 }
 
-// ReserveStatic implements lease.StaticReserver
+// Exclude keeps the IPv4 address ip from clients for as long as the database
+// is open, because of reason, which is part of error and log messages, like
+// "it is the address of the server". Reserve, Lease and ReserveStatic fail
+// for an excluded address with an error that wraps lease.ErrAddressExcluded
+// and gives the reason. A client may still have a lease or a reservation of
+// the address, from before it was excluded: Reserve and Lease remove it when
+// they refuse the client, which doesn't use the address anymore once it is
+// refused, and Release and DeleteReservation remove it like the one of any
+// other address. So does Decline, without storing that the address must not
+// be leased for a while, as it isn't leased anyway. Exclusions are kept in
+// memory only, so they must be made again whenever the database is opened.
+// Exclude fails if ip isn't an IPv4 address or is statically reserved.
+func (db *Database) Exclude(ip net.IP, reason string) error {
+	if r, ok := db.static.get(ip); ok {
+		return fmt.Errorf("IP %s is statically reserved for client %s", r.IP, idOf(r.Client))
+	}
+
+	return db.excluded.add(ip, reason)
+}
+
+// ReserveStatic implements lease.StaticReserver. It fails with
+// lease.ErrAddressExcluded for an excluded IP address.
 func (db *Database) ReserveStatic(ctx context.Context, r lease.ReservedAddress) error {
+	if reason, ok := db.excluded.get(r.IP); ok {
+		return fmt.Errorf("%w: %s", lease.ErrAddressExcluded, reason)
+	}
+
 	if err := db.static.add(r); err != nil {
 		return err
 	}
