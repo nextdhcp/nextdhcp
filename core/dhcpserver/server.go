@@ -368,6 +368,10 @@ func (s *Server) serveDHCPv4(c net.PacketConn, payload []byte, addr net.Addr) er
 		return nil
 	}
 
+	if Nak(resp) {
+		clearNak(msg, resp)
+	}
+
 	addr = updateConnectionAddresses(ctx, addr, cfg, msg, resp)
 
 	cfg.logger.Debug().Msgf("<- %s to %s (%s)", resp.MessageType(), addr, msg.HostName())
@@ -375,6 +379,42 @@ func (s *Server) serveDHCPv4(c net.PacketConn, payload []byte, addr net.Addr) er
 	response := resp.ToBytes()
 	_, err = c.WriteTo(response, addr)
 	return err
+}
+
+// nakOptions are the options that a DHCPNAK may have: those that RFC 2131,
+// table 3, allows, the client identifier, which RFC 6842 has servers return,
+// and the relay agent information, which RFC 3046 has them echo.
+var nakOptions = map[uint8]bool{
+	dhcpv4.OptionDHCPMessageType.Code():       true,
+	dhcpv4.OptionServerIdentifier.Code():      true,
+	dhcpv4.OptionMessage.Code():               true,
+	dhcpv4.OptionClassIdentifier.Code():       true,
+	dhcpv4.OptionClientIdentifier.Code():      true,
+	dhcpv4.OptionRelayAgentInformation.Code(): true,
+}
+
+// clearNak removes from resp, the DHCPNAK for req, what RFC 2131, table 3,
+// keeps out of a DHCPNAK: the addresses, the names and the options that the
+// handlers set for the client before one of them refused its request. It
+// sets the broadcast bit of the DHCPNAK for a relayed request, so that the
+// relay agent broadcasts it to the client, which may not have a correct
+// address (RFC 2131, section 4.3.2).
+func clearNak(req, resp *dhcpv4.DHCPv4) {
+	resp.ClientIPAddr = net.IPv4zero
+	resp.YourIPAddr = net.IPv4zero
+	resp.ServerIPAddr = net.IPv4zero
+	resp.ServerHostName = ""
+	resp.BootFileName = ""
+
+	for code := range resp.Options {
+		if !nakOptions[code] {
+			delete(resp.Options, code)
+		}
+	}
+
+	if req.GatewayIPAddr != nil && !req.GatewayIPAddr.IsUnspecified() {
+		resp.SetBroadcast()
+	}
 }
 
 // updateConnectionAddresses tries to get the correct source and destination connection tuples (IP + MAC)
