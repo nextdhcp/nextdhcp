@@ -1,10 +1,12 @@
 package socket
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/insomniacslk/dhcp/dhcpv4"
@@ -26,6 +28,14 @@ var (
 			Port: port,
 		})
 	}
+
+	// interfaceByIndex looks up the interface of a DHCPConn that reported
+	// that the network is down. Tests replace it.
+	interfaceByIndex = net.InterfaceByIndex
+
+	// netDownDelay is how long ReadFrom waits before it reads again from an
+	// interface that is down, so that it never spins on that error.
+	netDownDelay = time.Second
 )
 
 // ListenDHCP starts listening for DHCP requests on the given IP and interface
@@ -128,9 +138,28 @@ func (p *DHCPConn) ReadFrom(b []byte) (int, net.Addr, error) {
 				return 0, nil, &net.OpError{Op: "read", Net: "packet", Source: p.raw.LocalAddr(), Err: net.ErrClosed}
 			}
 
+			// The AF_PACKET socket reports once that its interface was
+			// taken down, and receives again when the interface is up
+			// again. So keep reading, unless the interface is gone: a
+			// socket of a removed interface never receives again.
+			if errors.Is(err, syscall.ENETDOWN) && p.ifaceExists() {
+				p.l.Warn().Msgf("[socket] interface %s is down: receiving requests again once it is up", p.iface.Name)
+				time.Sleep(netDownDelay)
+
+				continue
+			}
+
 			return 0, nil, err
 		}
 	}
+}
+
+// ifaceExists reports whether the interface the AF_PACKET socket is bound to
+// still exists.
+func (p *DHCPConn) ifaceExists() bool {
+	ifc, err := interfaceByIndex(p.iface.Index)
+
+	return err == nil && ifc.Name == p.iface.Name
 }
 
 // WriteTo sends a packet to the given addr. If addr is a *Addr the AF_PACKET

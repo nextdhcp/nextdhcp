@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -251,4 +252,75 @@ func TestDHCPConnReadFromAfterCloseReturnsErrClosed(t *testing.T) {
 
 	_, _, err := conn.ReadFrom(make([]byte, 4096))
 	require.ErrorIs(t, err, net.ErrClosed)
+}
+
+// failingRawConn is a fakeRawConn whose reads fail with errs, in order,
+// before they block until it is closed.
+type failingRawConn struct {
+	*fakeRawConn
+
+	mu   sync.Mutex
+	errs []error
+}
+
+func (f *failingRawConn) ReadFrom(b []byte) (int, net.Addr, error) {
+	f.mu.Lock()
+	if len(f.errs) > 0 {
+		err := f.errs[0]
+		f.errs = f.errs[1:]
+		f.mu.Unlock()
+
+		return 0, nil, err
+	}
+	f.mu.Unlock()
+
+	return f.fakeRawConn.ReadFrom(b)
+}
+
+// TestDHCPConnReadFromInterfaceDown checks that ReadFrom keeps reading when
+// the AF_PACKET socket reports that its interface was taken down, as the
+// socket receives again once the interface is up, and that it fails if the
+// interface is gone.
+func TestDHCPConnReadFromInterfaceDown(t *testing.T) {
+	origLookup, origDelay := interfaceByIndex, netDownDelay
+	t.Cleanup(func() { interfaceByIndex, netDownDelay = origLookup, origDelay })
+	netDownDelay = 0
+
+	iface := &net.Interface{Index: 7, Name: "test"}
+	netDown := &net.OpError{Op: "read", Net: "packet", Err: syscall.ENETDOWN}
+	readFailed := errors.New("read failed")
+
+	listen := func(t *testing.T) *DHCPConn {
+		t.Helper()
+
+		raw := &failingRawConn{fakeRawConn: newFakeRawConn(), errs: []error{netDown, readFailed}}
+		stubListeners(t, func(*net.Interface) (net.PacketConn, error) {
+			return raw, nil
+		})
+
+		conn, err := ListenDHCP(zerolog.Nop(), net.IPv4(127, 0, 0, 1), iface)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = conn.Close() })
+
+		return conn.(*DHCPConn)
+	}
+
+	t.Run("down", func(t *testing.T) {
+		interfaceByIndex = func(index int) (*net.Interface, error) {
+			require.Equal(t, 7, index)
+			return &net.Interface{Index: 7, Name: "test"}, nil
+		}
+
+		_, _, err := listen(t).ReadFrom(make([]byte, 4096))
+		require.ErrorIs(t, err, readFailed)
+	})
+
+	t.Run("removed", func(t *testing.T) {
+		interfaceByIndex = func(int) (*net.Interface, error) {
+			return nil, errors.New("no such network interface")
+		}
+
+		_, _, err := listen(t).ReadFrom(make([]byte, 4096))
+		require.ErrorIs(t, err, syscall.ENETDOWN)
+	})
 }
