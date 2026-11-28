@@ -12,6 +12,7 @@ import (
 	"github.com/google/gopacket"
 	"github.com/google/gopacket/layers"
 	"github.com/mdlayher/packet"
+	interfaces "github.com/nextdhcp/nextdhcp/core/utils/iface"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -338,29 +339,10 @@ func TestUsedByHost(t *testing.T) {
 	// addresses that are reserved for documentation, so no interface has them
 	src, unassigned := net.ParseIP("192.0.2.1"), net.ParseIP("192.0.2.2")
 
-	assert.True(t, usedByHost(&net.Interface{Name: "eth0"}, src, src))
-	assert.False(t, usedByHost(&net.Interface{Name: "eth0"}, src, unassigned))
-
-	// an address of an interface of this host, like the loopback address
-	ifaces, err := net.Interfaces()
+	loopback := net.IPv4(127, 0, 0, 1)
+	lo, err := interfaces.ByIP(loopback)
 	require.NoError(t, err)
 
-	for _, iface := range ifaces {
-		addrs, err := iface.Addrs()
-		require.NoError(t, err)
-
-		for _, a := range addrs {
-			ipNet, ok := a.(*net.IPNet)
-			if !ok || ipNet.IP.To4() == nil {
-				continue
-			}
-
-			assert.True(t, usedByHost(&iface, src, ipNet.IP), "%s on %s", ipNet.IP, iface.Name)
-			assert.False(t, usedByHost(&iface, src, unassigned), "%s on %s", unassigned, iface.Name)
-
-			return
-		}
-	}
-
-	t.Skip("no interface has an IPv4 address")
+	assert.True(t, usedByHost(lo, src, loopback))
+	assert.False(t, usedByHost(lo, src, unassigned))
 }

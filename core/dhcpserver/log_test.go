@@ -1,58 +1,20 @@
 package dhcpserver_test
 
 import (
-	"bufio"
-	"bytes"
-	"encoding/json"
 	"errors"
 	"net"
 	"strings"
-	"sync"
 	"testing"
 
 	"github.com/caddyserver/caddy/v2"
 	"github.com/insomniacslk/dhcp/dhcpv4"
 	"github.com/nextdhcp/nextdhcp/core/dhcpserver"
+	"github.com/nextdhcp/nextdhcp/core/log/logtest"
 	"github.com/rs/zerolog"
-	"github.com/rs/zerolog/log"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 )
-
-// logBuffer collects what zerolog logs. The servers log from the goroutines
-// that serve requests.
-type logBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (b *logBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	return b.buf.Write(p)
-}
-
-// messages returns the messages that were logged.
-func (b *logBuffer) messages(t *testing.T) []map[string]any {
-	t.Helper()
-
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	var messages []map[string]any
-
-	scanner := bufio.NewScanner(bytes.NewReader(b.buf.Bytes()))
-	for scanner.Scan() {
-		var m map[string]any
-		require.NoError(t, json.Unmarshal(scanner.Bytes(), &m), scanner.Text())
-		messages = append(messages, m)
-	}
-	require.NoError(t, scanner.Err())
-
-	return messages
-}
 
 // find returns the messages among messages whose text starts with prefix.
 func find(messages []map[string]any, prefix string) []map[string]any {
@@ -141,11 +103,7 @@ func TestLogging(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			logs := new(logBuffer)
-
-			orig := log.Logger
-			log.Logger = zerolog.New(logs)
-			t.Cleanup(func() { log.Logger = orig })
+			logs := logtest.Capture(t)
 
 			conn := newFakeConn()
 			t.Cleanup(dhcpserver.SetListenDHCP(func(zerolog.Logger, net.IP, *net.Interface) (net.PacketConn, error) {
@@ -157,35 +115,22 @@ func TestLogging(t *testing.T) {
 			require.Empty(t, warnings)
 
 			require.NoError(t, caddy.Load(cfgJSON, true))
+			t.Cleanup(func() { _ = caddy.Stop() })
 
-			stopped := false
-			t.Cleanup(func() {
-				if !stopped {
-					_ = caddy.Stop()
-				}
-			})
-
-			discover, err := dhcpv4.NewDiscovery(mac,
+			offer, ack := conn.bind(t, mac,
 				dhcpv4.WithTransactionID(dhcpv4.TransactionID{0x01, 0x02, 0x03, 0x04}),
 				dhcpv4.WithOption(dhcpv4.OptHostName("client")),
 			)
-			require.NoError(t, err)
-
-			offer := conn.exchange(t, discover)
 			require.Equal(t, dhcpv4.MessageTypeOffer, offer.MessageType())
-
-			request, err := dhcpv4.NewRequestFromOffer(offer, dhcpv4.WithOption(dhcpv4.OptHostName("client")))
-			require.NoError(t, err)
-			require.Equal(t, dhcpv4.MessageTypeAck, conn.exchange(t, request).MessageType())
+			require.Equal(t, dhcpv4.MessageTypeAck, ack.MessageType())
 
 			caddy.Log().Info("an info message of Caddy", zap.String("file", "Dhcpfile"))
 			caddy.Log().Error("an error of Caddy", zap.Error(errors.New("failed")))
 
 			// stopping waits until the requests are served, and logged
 			require.NoError(t, caddy.Stop())
-			stopped = true
 
-			messages := logs.messages(t)
+			messages := logs.Messages(t)
 
 			for _, m := range tc.logged {
 				assert.Equal(t, []map[string]any{m}, find(messages, m["message"].(string)))

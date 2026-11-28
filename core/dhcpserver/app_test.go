@@ -160,15 +160,16 @@ const servingDhcpfile = `
 `
 
 // bind sends a DISCOVER for client and a REQUEST for the address the server
-// offers, and returns the offer and the server's response to the request.
-func (c *fakeConn) bind(t *testing.T, client net.HardwareAddr) (offer, ack *dhcpv4.DHCPv4) {
+// offers, both with the modifiers applied, and returns the offer and the
+// server's response to the request.
+func (c *fakeConn) bind(t *testing.T, client net.HardwareAddr, modifiers ...dhcpv4.Modifier) (offer, ack *dhcpv4.DHCPv4) {
 	t.Helper()
 
-	discover, err := dhcpv4.NewDiscovery(client)
+	discover, err := dhcpv4.NewDiscovery(client, modifiers...)
 	require.NoError(t, err)
 
 	offer = c.exchange(t, discover)
-	request, err := dhcpv4.NewRequestFromOffer(offer)
+	request, err := dhcpv4.NewRequestFromOffer(offer, modifiers...)
 	require.NoError(t, err)
 
 	return offer, c.exchange(t, request)

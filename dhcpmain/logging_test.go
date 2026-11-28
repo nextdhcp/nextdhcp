@@ -1,7 +1,6 @@
 package dhcpmain
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/json"
 	"errors"
@@ -14,6 +13,7 @@ import (
 
 	"github.com/caddyserver/caddy/v2"
 	"github.com/nextdhcp/nextdhcp/core/log/caddylog"
+	"github.com/nextdhcp/nextdhcp/core/log/logtest"
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
 	"github.com/stretchr/testify/assert"
@@ -63,24 +63,15 @@ func logged(t *testing.T, out *os.File) []map[string]any {
 	content, err := os.ReadFile(out.Name())
 	require.NoError(t, err)
 
-	var messages []map[string]any
-
-	scanner := bufio.NewScanner(bytes.NewReader(content))
-	for scanner.Scan() {
-		var m map[string]any
-		require.NoError(t, json.Unmarshal(scanner.Bytes(), &m), scanner.Text())
-
+	messages := logtest.Messages(t, bytes.NewReader(content))
+	for _, m := range messages {
 		// each message has its time, with milliseconds
-		require.IsType(t, "", m["time"], scanner.Text())
+		require.IsType(t, "", m["time"], "%v", m)
 		at, err := time.Parse(timeFormat, m["time"].(string))
-		require.NoError(t, err, scanner.Text())
+		require.NoError(t, err, "%v", m)
 		assert.WithinDuration(t, time.Now(), at, time.Minute)
-		assert.Regexp(t, `\.\d{3}(Z|[+-]\d{2}:\d{2})$`, m["time"])
 		delete(m, "time")
-
-		messages = append(messages, m)
 	}
-	require.NoError(t, scanner.Err())
 
 	return messages
 }

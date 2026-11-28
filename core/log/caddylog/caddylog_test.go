@@ -1,18 +1,16 @@
 package caddylog
 
 import (
-	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
-	"strings"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/caddyserver/caddy/v2"
+	"github.com/nextdhcp/nextdhcp/core/log/logtest"
 	"github.com/rs/zerolog"
-	"github.com/rs/zerolog/log"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
@@ -47,39 +45,6 @@ func (*testApp) Provision(ctx caddy.Context) error {
 func (*testApp) Start() error { return nil }
 func (*testApp) Stop() error  { return nil }
 
-// capture makes zerolog's global logger log to the returned buffer, without
-// the time, until the test ends.
-func capture(t *testing.T) *bytes.Buffer {
-	t.Helper()
-
-	buf := new(bytes.Buffer)
-
-	orig := log.Logger
-	log.Logger = zerolog.New(buf)
-	t.Cleanup(func() { log.Logger = orig })
-
-	return buf
-}
-
-// logged returns the messages that were logged to buf, and empties buf.
-func logged(t *testing.T, buf *bytes.Buffer) []map[string]any {
-	t.Helper()
-
-	var messages []map[string]any
-
-	scanner := bufio.NewScanner(buf)
-	for scanner.Scan() {
-		var m map[string]any
-		require.NoError(t, json.Unmarshal(scanner.Bytes(), &m), scanner.Text())
-		messages = append(messages, m)
-	}
-	require.NoError(t, scanner.Err())
-
-	buf.Reset()
-
-	return messages
-}
-
 // newCore returns a provisioned core that logs from level on.
 func newCore(t *testing.T, level string) *Core {
 	t.Helper()
@@ -91,7 +56,7 @@ func newCore(t *testing.T, level string) *Core {
 }
 
 func TestCoreLogsWithZerolog(t *testing.T) {
-	buf := capture(t)
+	buf := logtest.Capture(t)
 	logger := zap.New(newCore(t, "debug"))
 
 	logger.Debug("a debug message")
@@ -108,11 +73,11 @@ func TestCoreLogsWithZerolog(t *testing.T) {
 		{"level": "error", "message": "an error"},
 		{"level": "error", "message": "a critical error"},
 		{"level": "panic", "message": "a panic"},
-	}, logged(t, buf))
+	}, buf.Messages(t))
 }
 
 func TestCoreLogsFields(t *testing.T) {
-	buf := capture(t)
+	buf := logtest.Capture(t)
 	logger := zap.New(newCore(t, "debug"))
 
 	logger.Named("dhcp").Named("handlers").Info("a message",
@@ -137,7 +102,7 @@ func TestCoreLogsFields(t *testing.T) {
 		"error":     "failed",
 		"strings":   []any{"a", "b"},
 		"namespace": map[string]any{"nested": "value"},
-	}}, logged(t, buf))
+	}}, buf.Messages(t))
 
 	// the fields of a logger are logged with each of its messages, and not
 	// with those of the logger it was made from
@@ -150,17 +115,17 @@ func TestCoreLogsFields(t *testing.T) {
 		{"level": "info", "message": "with a field", "signal": "SIGUSR1", "file": "Dhcpfile"},
 		{"level": "warn", "message": "with two fields", "signal": "SIGUSR1", "adapter": "dhcpfile"},
 		{"level": "info", "message": "without fields"},
-	}, logged(t, buf))
+	}, buf.Messages(t))
 }
 
 func TestCoreLogsCallerAndStack(t *testing.T) {
-	buf := capture(t)
+	buf := logtest.Capture(t)
 	logger := zap.New(newCore(t, "debug"), zap.AddCaller(), zap.AddStacktrace(zapcore.ErrorLevel))
 
 	logger.Info("with caller")
 	logger.Error("with caller and stack")
 
-	messages := logged(t, buf)
+	messages := buf.Messages(t)
 	require.Len(t, messages, 2)
 
 	assert.Contains(t, messages[0]["caller"], "caddylog_test.go:")
@@ -187,7 +152,7 @@ func TestCoreLevel(t *testing.T) {
 
 	for level, expected := range levels {
 		t.Run(level, func(t *testing.T) {
-			buf := capture(t)
+			buf := logtest.Capture(t)
 
 			if level == "default" {
 				level = ""
@@ -195,22 +160,16 @@ func TestCoreLevel(t *testing.T) {
 
 			// zap exits after it logged a message of the fatal level, unless
 			// it is told to do something else
-			logger := zap.New(newCore(t, level), zap.WithFatalHook(zapcore.WriteThenGoexit))
+			logger := zap.New(newCore(t, level), zap.WithFatalHook(zapcore.WriteThenPanic))
 
 			logger.Debug("debug")
 			logger.Info("info")
 			logger.Warn("warn")
 			logger.Error("error")
-
-			done := make(chan struct{})
-			go func() {
-				defer close(done)
-				logger.Fatal("fatal")
-			}()
-			<-done
+			assert.PanicsWithValue(t, "fatal", func() { logger.Fatal("fatal") })
 
 			var messages []any
-			for _, m := range logged(t, buf) {
+			for _, m := range buf.Messages(t) {
 				assert.Equal(t, m["level"], m["message"])
 				messages = append(messages, m["message"])
 			}
@@ -229,18 +188,12 @@ func TestCoreLevel(t *testing.T) {
 // after a message of the fatal level to the zap logger of the message, which
 // first lets all its cores log the message.
 func TestCoreWritesFatalWithoutExiting(t *testing.T) {
-	buf := capture(t)
+	buf := logtest.Capture(t)
 	c := newCore(t, "info")
 
 	require.NoError(t, c.Write(zapcore.Entry{Level: zapcore.FatalLevel, Message: "a fatal error"}, nil))
 
-	assert.Equal(t, []map[string]any{{"level": "fatal", "message": "a fatal error"}}, logged(t, buf))
-}
-
-// coreConfig is the configuration of a log core.
-type coreConfig struct {
-	Module string `json:"module"`
-	Level  string `json:"level"`
+	assert.Equal(t, []map[string]any{{"level": "fatal", "message": "a fatal error"}}, buf.Messages(t))
 }
 
 func TestConfigure(t *testing.T) {
@@ -262,11 +215,8 @@ func TestConfigure(t *testing.T) {
 
 	require.Same(t, l, cfg.Logging.Logs[caddy.DefaultLoggerName])
 	assert.JSONEq(t, `{"output": "discard"}`, string(l.WriterRaw))
+	assert.JSONEq(t, `{"module": "zerolog", "level": "debug"}`, string(l.CoreRaw))
 	assert.Equal(t, []string{"admin"}, l.Exclude)
-
-	var core coreConfig
-	require.NoError(t, json.Unmarshal(l.CoreRaw, &core))
-	assert.Equal(t, coreConfig{Module: "zerolog", Level: "debug"}, core)
 }
 
 // testConfig returns a configuration with a testApp, whose logging is
@@ -278,6 +228,20 @@ func testConfig(level zerolog.Level) *caddy.Config {
 	Configure(cfg, level)
 
 	return cfg
+}
+
+// logAtEachLevel logs the message "zerolog" with l, and the message "zap"
+// with zl, at each level but fatal.
+func logAtEachLevel(l zerolog.Logger, zl *zap.Logger) {
+	l.Debug().Msg("zerolog")
+	l.Info().Msg("zerolog")
+	l.Warn().Msg("zerolog")
+	l.Error().Msg("zerolog")
+
+	zl.Debug("zap")
+	zl.Info("zap")
+	zl.Warn("zap")
+	zl.Error("zap")
 }
 
 // TestConfiguredLogging checks that, with a configuration that Configure
@@ -297,63 +261,48 @@ func TestConfiguredLogging(t *testing.T) {
 
 	for level, expected := range levels {
 		t.Run(level.String(), func(t *testing.T) {
-			buf := capture(t)
+			buf := logtest.Capture(t)
+
+			// logged returns what logAtEachLevel gets logged by loggers with
+			// the given name, if any
+			logged := func(name string) []map[string]any {
+				var messages []map[string]any
+				for _, message := range []string{"zerolog", "zap"} {
+					for _, l := range expected {
+						m := map[string]any{"level": l, "message": message}
+						if name != "" {
+							m["logger"] = name
+						}
+
+						messages = append(messages, m)
+					}
+				}
+
+				return messages
+			}
 
 			var moduleLevel zerolog.Level
 			provisioned = func(ctx caddy.Context) {
 				l := Logger(ctx)
 				moduleLevel = l.GetLevel()
 
-				l.Debug().Msg("zerolog")
-				l.Info().Msg("zerolog")
-				l.Warn().Msg("zerolog")
-				l.Error().Msg("zerolog")
-
-				ctx.Logger().Debug("zap")
-				ctx.Logger().Info("zap")
-				ctx.Logger().Warn("zap")
-				ctx.Logger().Error("zap")
+				logAtEachLevel(l, ctx.Logger())
 			}
 			t.Cleanup(func() { provisioned = nil })
 
 			require.NoError(t, caddy.Validate(testConfig(level)))
 
 			assert.Equal(t, level, moduleLevel)
-
-			var messages []map[string]any
-			for _, logger := range []string{"zerolog", "zap"} {
-				for _, l := range expected {
-					messages = append(messages, map[string]any{
-						"level":   l,
-						"logger":  "caddylog_test",
-						"message": logger,
-					})
-				}
-			}
-			assert.Equal(t, messages, logged(t, buf))
+			assert.Equal(t, logged("caddylog_test"), buf.Messages(t))
 
 			// The default logger is the one of the configuration that was
 			// loaded last, also once it doesn't run anymore
 			def := Default()
 			assert.Equal(t, level, def.GetLevel())
 
-			def.Debug().Msg("zerolog")
-			def.Info().Msg("zerolog")
-			def.Warn().Msg("zerolog")
-			def.Error().Msg("zerolog")
+			logAtEachLevel(def, caddy.Log())
 
-			caddy.Log().Debug("zap")
-			caddy.Log().Info("zap")
-			caddy.Log().Warn("zap")
-			caddy.Log().Error("zap")
-
-			messages = nil
-			for _, logger := range []string{"zerolog", "zap"} {
-				for _, l := range expected {
-					messages = append(messages, map[string]any{"level": l, "message": logger})
-				}
-			}
-			assert.Equal(t, messages, logged(t, buf))
+			assert.Equal(t, logged(""), buf.Messages(t))
 		})
 	}
 }
@@ -361,7 +310,7 @@ func TestConfiguredLogging(t *testing.T) {
 // TestLoggerOfExcludedModule checks that a module whose logs Caddy's logging
 // configuration excludes doesn't log with zerolog either.
 func TestLoggerOfExcludedModule(t *testing.T) {
-	buf := capture(t)
+	buf := logtest.Capture(t)
 
 	cfg := testConfig(zerolog.DebugLevel)
 	cfg.Logging.Logs[caddy.DefaultLoggerName].Exclude = []string{"caddylog_test"}
@@ -379,13 +328,13 @@ func TestLoggerOfExcludedModule(t *testing.T) {
 	require.NoError(t, caddy.Validate(cfg))
 
 	assert.Equal(t, zerolog.Disabled, moduleLevel)
-	assert.Empty(t, logged(t, buf))
+	assert.Empty(t, buf.Messages(t))
 }
 
 // TestLoggerWithoutConfig checks the logger of a module that is provisioned
 // without a configuration, as tests do: Caddy logs everything then.
 func TestLoggerWithoutConfig(t *testing.T) {
-	buf := capture(t)
+	buf := logtest.Capture(t)
 
 	ctx, cancel := caddy.NewContext(caddy.Context{Context: context.Background()})
 	defer cancel()
@@ -395,11 +344,11 @@ func TestLoggerWithoutConfig(t *testing.T) {
 
 	l.Debug().Msg("a debug message")
 
-	assert.Equal(t, []map[string]any{{"level": "debug", "message": "a debug message"}}, logged(t, buf))
+	assert.Equal(t, []map[string]any{{"level": "debug", "message": "a debug message"}}, buf.Messages(t))
 }
 
 func TestRedirectDefault(t *testing.T) {
-	buf := capture(t)
+	buf := logtest.Capture(t)
 
 	RedirectDefault(zerolog.WarnLevel)
 
@@ -417,7 +366,7 @@ func TestRedirectDefault(t *testing.T) {
 		{"level": "warn", "logger": "admin", "message": "a warning", "address": "localhost:2019"},
 		{"level": "error", "message": "an error", "error": "failed"},
 		{"level": "warn", "message": "a warning of NextDHCP"},
-	}, logged(t, buf))
+	}, buf.Messages(t))
 }
 
 // TestRedirectedNote checks why NextDHCP redirects Caddy's default logger at
@@ -433,7 +382,7 @@ func TestRedirectedNote(t *testing.T) {
 		zerolog.WarnLevel: false,
 	} {
 		t.Run(level.String(), func(t *testing.T) {
-			buf := capture(t)
+			buf := logtest.Capture(t)
 
 			// like when NextDHCP starts, Caddy's default log writes to
 			// standard error
@@ -442,7 +391,10 @@ func TestRedirectedNote(t *testing.T) {
 			RedirectDefault(level)
 			require.NoError(t, caddy.Validate(testConfig(zerolog.DebugLevel)))
 
-			assert.Equal(t, noted, strings.Contains(buf.String(), note), buf.String())
+			messages := buf.Messages(t)
+			assert.Equal(t, noted, slices.ContainsFunc(messages, func(m map[string]any) bool {
+				return m["message"] == note
+			}), "%v", messages)
 		})
 	}
 }
