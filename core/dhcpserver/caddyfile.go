@@ -34,14 +34,19 @@ func (Adapter) Adapt(body []byte, options map[string]any) ([]byte, []caddyconfig
 		filename = DefaultConfigFile
 	}
 
-	// The parser fails to read an empty file, with a bare "EOF"
-	if len(body) == 0 {
-		return nil, nil, fmt.Errorf("%s is empty", filename)
+	// The parser fails to read a file without content, with a bare "EOF"
+	var serverBlocks []caddyfile.ServerBlock
+	if len(body) > 0 {
+		var err error
+		if serverBlocks, err = caddyfile.Parse(filename, body); err != nil {
+			return nil, nil, err
+		}
 	}
 
-	serverBlocks, err := caddyfile.Parse(filename, body)
-	if err != nil {
-		return nil, nil, err
+	// Without a server block, NextDHCP would run without serving a subnet,
+	// and reloading such a Dhcpfile would stop serving all subnets
+	if len(serverBlocks) == 0 {
+		return nil, nil, fmt.Errorf("%s configures no subnet to serve", filename)
 	}
 
 	cfg, warnings, err := ServerType{}.Setup(serverBlocks, options)

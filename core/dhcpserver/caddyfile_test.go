@@ -200,7 +200,18 @@ func TestAdaptErrors(t *testing.T) {
 		})
 	}
 
-	// the parser's error for an empty file doesn't say what is wrong
-	_, _, err := adapt(t, "")
-	assert.EqualError(t, err, "Dhcpfile is empty")
+	// A Dhcpfile without a server block configures nothing to serve. That
+	// includes a file without content, which the parser fails to read with
+	// an error that doesn't say what is wrong.
+	for name, dhcpfile := range map[string]string{
+		"no content":           "",
+		"blank":                " \n\t\n",
+		"byte order mark only": "\ufeff",
+		"comments only":        "# 127.0.0.1/8 {\n#\tlease 1h\n# }\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, _, err := adapt(t, dhcpfile)
+			assert.EqualError(t, err, "Dhcpfile configures no subnet to serve")
+		})
+	}
 }

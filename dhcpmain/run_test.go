@@ -127,6 +127,7 @@ func TestReload(t *testing.T) {
 		for name, file := range map[string]string{
 			"syntax error": writeDhcpfile(t, "127.0.0.1/8 {\n"),
 			"missing":      filepath.Join(t.TempDir(), "Dhcpfile"),
+			"no subnet":    writeDhcpfile(t, "# 127.0.0.1/8 {\n# }\n"),
 		} {
 			r := newReloader(running)
 			c := new(fakeCaddy)
