@@ -121,30 +121,41 @@ func TestServerAddressLeasedBefore(t *testing.T) {
 	ctx := context.Background()
 	serverIP := net.IP{127, 0, 0, 1}
 	client := net.HardwareAddr{0x00, 0xaa, 0xbb, 0xcc, 0xdd, 0xee}
-	file := filepath.Join(t.TempDir(), "leases.db")
 
-	store, err := storage.Open("bolt", map[string][]string{"file": {file}})
-	require.NoError(t, err)
-	require.NoError(t, store.Create(ctx, serverIP, lease.HardwareAddrID(client), true, time.Now().Add(time.Hour)))
-	require.NoError(t, store.(io.Closer).Close())
+	for name, ask := range map[string]func(t *testing.T, conn *fakeConn){
+		// the client extends its lease, which the server refuses
+		"renews": func(t *testing.T, conn *fakeConn) {
+			assert.Equal(t, dhcpv4.MessageTypeNak, conn.renew(t, client, serverIP).MessageType())
+		},
+		// the client lost its lease, for example as it was replaced
+		"discovers": func(*testing.T, *fakeConn) {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			file := filepath.Join(t.TempDir(), "leases.db")
 
-	conn := newFakeConn()
-	app := startAppWithConn(t, fmt.Sprintf(ownAddressDhcpfile, "bolt "+file), conn)
+			store, err := storage.Open("bolt", map[string][]string{"file": {file}})
+			require.NoError(t, err)
+			require.NoError(t, store.Create(ctx, serverIP, lease.HardwareAddrID(client), true, time.Now().Add(time.Hour)))
+			require.NoError(t, store.(io.Closer).Close())
 
-	// the client may still use the address until it asks for it
-	leases, err := app.Servers[0].Database.Leases(ctx)
-	require.NoError(t, err)
-	require.Len(t, leases, 1)
-	assert.Equal(t, serverIP.String(), leases[0].Address.String())
+			conn := newFakeConn()
+			app := startAppWithConn(t, fmt.Sprintf(ownAddressDhcpfile, "bolt "+file), conn)
 
-	assert.Equal(t, dhcpv4.MessageTypeNak, conn.renew(t, client, serverIP).MessageType())
+			// the client may still use the address until it asks for one
+			leases, err := app.Servers[0].Database.Leases(ctx)
+			require.NoError(t, err)
+			require.Len(t, leases, 1)
+			assert.Equal(t, serverIP.String(), leases[0].Address.String())
 
-	conn.leaseAddress(t, client, "127.0.0.2")
+			ask(t, conn)
+			conn.leaseAddress(t, client, "127.0.0.2")
 
-	leases, err = app.Servers[0].Database.Leases(ctx)
-	require.NoError(t, err)
-	require.Len(t, leases, 1)
-	assert.Equal(t, "127.0.0.2", leases[0].Address.String())
+			leases, err = app.Servers[0].Database.Leases(ctx)
+			require.NoError(t, err)
+			require.Len(t, leases, 1)
+			assert.Equal(t, "127.0.0.2", leases[0].Address.String())
+		})
+	}
 }
 
 // TestServerAddressStatic checks that a server whose address is assigned to
