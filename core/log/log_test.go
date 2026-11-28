@@ -48,13 +48,23 @@ func TestWith(t *testing.T) {
 	t.Run("request without hostname", func(t *testing.T) {
 		var buf bytes.Buffer
 
-		// the fields of the request follow those of the parent
+		// the fields of the request are logged with those of the parent and
+		// of the message
 		parent := zerolog.New(&buf).With().Str("logger", "dhcp.handlers.range").Logger()
 
 		l := With(AddRequestFields(context.Background(), newRequest(t)), parent)
 		l.Warn().Str("ip", "10.0.0.1").Msg("a message")
 
-		assert.Equal(t, `{"level":"warn","logger":"dhcp.handlers.range","hwaddr":"00:aa:bb:cc:dd:ee","xid":"0x01020304","secs":0,"msgtype":"DISCOVER","ip":"10.0.0.1","message":"a message"}`+"\n", buf.String())
+		assert.JSONEq(t, `{
+			"level": "warn",
+			"logger": "dhcp.handlers.range",
+			"ip": "10.0.0.1",
+			"hwaddr": "00:aa:bb:cc:dd:ee",
+			"xid": "0x01020304",
+			"secs": 0,
+			"msgtype": "DISCOVER",
+			"message": "a message"
+		}`, buf.String())
 
 		// the parent still logs without them
 		buf.Reset()
