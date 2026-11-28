@@ -176,3 +176,64 @@ func TestServerAddressStatic(t *testing.T) {
 	assert.ErrorContains(t, err, "failed to reserve static IP 127.0.0.1 for client 00:aa:bb:cc:dd:ee: IP is not available to clients: it is the address of the server")
 	assert.NoError(t, app.Cleanup())
 }
+
+// TestSubnetAddressesNotLeased checks that no client gets the network or the
+// broadcast address of the subnet, which no host can have (RFC 1122, section
+// 3.2.1.3), although a range has them.
+func TestSubnetAddressesNotLeased(t *testing.T) {
+	const dhcpfile = `
+127.0.0.1/8 {
+	database memory
+	%s
+}
+`
+
+	client := net.HardwareAddr{0x00, 0xaa, 0xbb, 0xcc, 0xdd, 0xee}
+
+	for name, tc := range map[string]struct {
+		ranges  string // a range with the address
+		address net.IP
+		offered string // the address of the range that a client gets
+		reason  string
+	}{
+		// the range starts with the network address and the address of the
+		// server
+		"network address": {
+			ranges:  "range 127.0.0.0 127.0.0.2",
+			address: net.IP{127, 0, 0, 0},
+			offered: "127.0.0.2",
+			reason:  "it is the network address of the subnet",
+		},
+		"broadcast address": {
+			ranges:  "range 127.255.255.254 127.255.255.255",
+			address: net.IP{127, 255, 255, 255},
+			offered: "127.255.255.254",
+			reason:  "it is the broadcast address of the subnet",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			conn := startApp(t, fmt.Sprintf(dhcpfile, tc.ranges))
+
+			discover, err := dhcpv4.NewDiscovery(client, dhcpv4.WithOption(dhcpv4.OptRequestedIPAddress(tc.address)))
+			require.NoError(t, err)
+
+			offer := conn.exchange(t, discover)
+			assert.Equal(t, dhcpv4.MessageTypeOffer, offer.MessageType())
+			assert.Equal(t, tc.offered, offer.YourIPAddr.String())
+
+			assert.Equal(t, dhcpv4.MessageTypeNak, conn.request(t, client, tc.address).MessageType())
+
+			conn.leaseAddress(t, client, tc.offered)
+
+			// and the address can't be assigned to a client
+			_, app, err := adapt(t, fmt.Sprintf(dhcpfile, "static 00:aa:bb:cc:dd:ee "+tc.address.String()))
+			require.NoError(t, err)
+
+			ctx, cancel := caddy.NewContext(caddy.Context{Context: context.Background()})
+			defer cancel()
+
+			assert.ErrorContains(t, app.Provision(ctx), "IP is not available to clients: "+tc.reason)
+			assert.NoError(t, app.Cleanup())
+		})
+	}
+}

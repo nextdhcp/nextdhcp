@@ -18,7 +18,8 @@ an address (i.e. in RENEWING state) it will get the very same address assigned. 
 not able to find a suitable address the next plugin will be called. Typically, the `range` plugin should
 be one of the last plugins used. This plugin may be specified multiple times per DHCP server block.
 IP addresses that the [*static*](../static) plugin of the server block assigns to clients are never
-leased to other clients. Neither is the address of the server itself, which a range may include.
+leased to other clients. Neither are the address of the server itself and the network and broadcast
+addresses of the subnet, which a range may include.
 
 A client releases its address with a DHCPRELEASE message. A client that finds that another device on
 the network already uses the address it was given declines it with a DHCPDECLINE message. The address is

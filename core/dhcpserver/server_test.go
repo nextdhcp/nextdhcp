@@ -160,3 +160,41 @@ func TestUpdateConnectionAddresses(t *testing.T) {
 		})
 	}
 }
+
+// TestSubnetAddresses checks the addresses of a subnet that no host can
+// have: its network address and its broadcast address (RFC 1122, section
+// 3.2.1.3), which are host addresses if the prefix has 31 bits (RFC 3021).
+func TestSubnetAddresses(t *testing.T) {
+	for cidr, expected := range map[string][]string{
+		"192.168.0.1/24":    {"192.168.0.0", "192.168.0.255"},
+		"10.1.2.3/8":        {"10.0.0.0", "10.255.255.255"},
+		"172.16.5.130/26":   {"172.16.5.128", "172.16.5.191"},
+		"192.168.0.6/30":    {"192.168.0.4", "192.168.0.7"},
+		"192.168.0.6/31":    nil,
+		"192.168.0.6/32":    nil,
+		"fd00::1/64":        nil,
+		"::ffff:10.0.0.1/8": nil,
+	} {
+		_, subnet, err := net.ParseCIDR(cidr)
+		require.NoError(t, err, cidr)
+
+		network, broadcast, ok := subnetAddresses(*subnet)
+		if expected == nil {
+			assert.False(t, ok, cidr)
+			continue
+		}
+
+		require.True(t, ok, cidr)
+		assert.Equal(t, expected, []string{network.String(), broadcast.String()}, cidr)
+	}
+
+	// The subnet of an interface has the address of the interface instead
+	// of the network address, and may have it in its 16 byte form
+	network, broadcast, ok := subnetAddresses(net.IPNet{IP: net.ParseIP("192.168.0.5"), Mask: net.CIDRMask(24, 32)})
+	require.True(t, ok)
+	assert.Equal(t, "192.168.0.0", network.String())
+	assert.Equal(t, "192.168.0.255", broadcast.String())
+
+	_, _, ok = subnetAddresses(net.IPNet{})
+	assert.False(t, ok)
+}
