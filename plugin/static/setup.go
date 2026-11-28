@@ -105,7 +105,7 @@ func setupStatic(h dhcpserver.Helper) (caddy.Module, error) {
 // server block.
 func (s *Plugin) UnmarshalCaddyfile(c *caddyfile.Dispenser) error {
 	addr := make(map[string]net.IP)
-	ips := make(map[string]struct{})
+	ips := make(map[string]string) // the client of each IP address
 
 	for c.Next() {
 		if !c.NextArg() {
@@ -130,12 +130,12 @@ func (s *Plugin) UnmarshalCaddyfile(c *caddyfile.Dispenser) error {
 			return fmt.Errorf("static IP address %s has already been configured for client %s", e.String(), key)
 		}
 
-		if _, ok := ips[ip.String()]; ok {
-			return fmt.Errorf("IP %s already used for client %s", ip, key)
+		if other, ok := ips[ip.String()]; ok {
+			return fmt.Errorf("IP %s already used for client %s", ip, other)
 		}
 
 		addr[key] = ip
-		ips[ip.String()] = struct{}{}
+		ips[ip.String()] = key
 	}
 
 	s.Addresses = addr
