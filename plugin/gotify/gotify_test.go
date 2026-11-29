@@ -15,7 +15,6 @@ import (
 	"github.com/nextdhcp/nextdhcp/plugin/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"go.uber.org/zap"
 )
 
 func TestNotificationPrepare(t *testing.T) {
@@ -167,7 +166,6 @@ func TestGotifyServeDHCP(t *testing.T) {
 				token:   "some-token-4",
 			},
 		},
-		l:    zap.NewNop().Sugar(),
 		next: test.ErrorHandler,
 	}
 
@@ -214,7 +212,6 @@ func TestGotifyNoResponse(t *testing.T) {
 				token: "some-token",
 			},
 		},
-		l: zap.NewNop().Sugar(),
 		next: test.HandlerFunc(func(context.Context, *dhcpv4.DHCPv4, *dhcpv4.DHCPv4) error {
 			return dhcpserver.ErrNoResponse
 		}),

@@ -4,12 +4,12 @@ import (
 	"context"
 	"net"
 
-	"github.com/nextdhcp/nextdhcp/core/log"
+	"github.com/rs/zerolog"
 )
 
 // SetListenDHCP replaces the function servers open their connection with,
 // and returns a function that restores it.
-func SetListenDHCP(f func(l log.Logger, ip net.IP, ifc *net.Interface) (net.PacketConn, error)) (restore func()) {
+func SetListenDHCP(f func(l zerolog.Logger, ip net.IP, ifc *net.Interface) (net.PacketConn, error)) (restore func()) {
 	orig := listenDHCP
 	listenDHCP = f
 
@@ -23,4 +23,9 @@ func SetProbeAddress(f func(ctx context.Context, ifc *net.Interface, ip, addr ne
 	probeAddress = f
 
 	return func() { probeAddress = orig }
+}
+
+// WaitServed waits until the server served the requests it read so far.
+func (s *Server) WaitServed() {
+	s.dhcpWg.Wait()
 }

@@ -64,9 +64,19 @@ func (m *MockDatabase) Decline(_ context.Context, ip net.IP, cli lease.Client, u
 	return m.Called(ip, cli, until).Error(0)
 }
 
+// ClientRecords implements the lease.ClientFinder interface
+func (m *MockDatabase) ClientRecords(_ context.Context, cli lease.Client) ([]lease.ClientRecord, error) {
+	args := m.Called(cli)
+
+	records, _ := args.Get(0).([]lease.ClientRecord)
+
+	return records, args.Error(1)
+}
+
 // compile time checks
 var (
 	_ lease.Database       = &MockDatabase{}
 	_ lease.StaticReserver = &MockDatabase{}
 	_ lease.Decliner       = &MockDatabase{}
+	_ lease.ClientFinder   = &MockDatabase{}
 )

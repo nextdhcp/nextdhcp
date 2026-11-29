@@ -3,19 +3,21 @@ package storage
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"time"
 
 	"github.com/nextdhcp/nextdhcp/core/lease"
 	dhcpLog "github.com/nextdhcp/nextdhcp/core/log"
-	"go.uber.org/zap"
+	"github.com/rs/zerolog"
 )
 
 // Database implements lease.Database
 type Database struct {
-	store  LeaseStorage
-	l      dhcpLog.Logger
-	static staticReservations
+	store    LeaseStorage
+	l        zerolog.Logger
+	static   staticReservations
+	excluded exclusions
 }
 
 // idOf returns the ID that storages identify cli by.
@@ -26,14 +28,11 @@ func idOf(cli lease.Client) lease.ClientID {
 // NewDatabase creates a new database that uses store for persistence. It
 // discards the errors it logs until a logger is set with SetLogger.
 func NewDatabase(store LeaseStorage) *Database {
-	return &Database{
-		store: store,
-		l:     zap.NewNop().Sugar(),
-	}
+	return &Database{store: store}
 }
 
 // SetLogger sets the logger that db logs errors to.
-func (db *Database) SetLogger(l dhcpLog.Logger) {
+func (db *Database) SetLogger(l zerolog.Logger) {
 	db.l = l
 }
 
@@ -52,7 +51,7 @@ func (db *Database) Leases(ctx context.Context) ([]lease.Lease, error) {
 				return nil, err
 			}
 
-			db.l.Errorf("An error occured while loading IP lease for %s: %s", ip.String(), err.Error())
+			db.l.Error().Msgf("An error occured while loading IP lease for %s: %s", ip.String(), err.Error())
 			continue
 		}
 
@@ -87,7 +86,7 @@ func (db *Database) ReservedAddresses(ctx context.Context) (lease.ReservedAddres
 				return nil, err
 			}
 
-			db.l.Errorf("An error occured while loading IP reservation for %s: %s", ip.String(), err.Error())
+			db.l.Error().Msgf("An error occured while loading IP reservation for %s: %s", ip.String(), err.Error())
 			continue
 		}
 
@@ -108,9 +107,9 @@ func (db *Database) ReservedAddresses(ctx context.Context) (lease.ReservedAddres
 }
 
 // addressHandler reserves, leases and releases one IP address: Database
-// decides once how to handle an address, and then calls its handler, a
-// staticAddress for a statically reserved address and a storedAddress for
-// any other.
+// decides once how to handle an address, and then calls its handler, an
+// excludedAddress for an excluded address, a staticAddress for a statically
+// reserved address and a storedAddress for any other.
 type addressHandler interface {
 	reserve(ctx context.Context, cli lease.Client) error
 	leaseTo(ctx context.Context, cli lease.Client, leaseTime time.Duration, renew bool) (time.Duration, error)
@@ -121,6 +120,11 @@ type addressHandler interface {
 
 // address returns the handler of ip.
 func (db *Database) address(ip net.IP) addressHandler {
+	if reason, ok := db.excluded.get(ip); ok {
+		// storages store addresses in their 4 byte form
+		return &excludedAddress{storedAddress: storedAddress{db: db, ip: ip.To4()}, reason: reason}
+	}
+
 	if r, ok := db.static.get(ip); ok {
 		return &staticAddress{db: db, r: r}
 	}
@@ -192,6 +196,37 @@ func (db *Database) Decline(ctx context.Context, ip net.IP, cli lease.Client, un
 	return db.address(ip).decline(ctx, cli, until)
 }
 
+// ClientRecords implements lease.ClientFinder. The lease or the reservation
+// that is stored for the client comes before its static reservation. The
+// database has no records of a client without hardware address, which it
+// identifies clients by.
+func (db *Database) ClientRecords(ctx context.Context, cli lease.Client) ([]lease.ClientRecord, error) {
+	id := idOf(cli)
+	if id == "" {
+		return nil, nil
+	}
+
+	var records []lease.ClientRecord
+
+	ip, leased, expiration, err := db.store.FindByID(ctx, id)
+	switch {
+	case err == nil:
+		records = append(records, lease.ClientRecord{
+			IP:      append(net.IP(nil), ip...),
+			Leased:  leased,
+			Expires: &expiration,
+		})
+	case !IsNotFound(err):
+		return nil, err
+	}
+
+	if r, ok := db.static.forClient(id); ok {
+		records = append(records, lease.ClientRecord{IP: append(net.IP(nil), r.IP...)})
+	}
+
+	return records, nil
+}
+
 // declinedID returns the client ID of the reservation that keeps the
 // declined IP address ip from being leased. Clients are identified by their
 // hardware address, so no client has it, and storages hold one entry per
@@ -200,13 +235,39 @@ func declinedID(ip net.IP) lease.ClientID {
 	return lease.ClientID("declined " + ip.String())
 }
 
-// ReserveStatic implements lease.StaticReserver
+// Exclude keeps the IPv4 address ip from clients for as long as the database
+// is open, because of reason, which is part of error and log messages, like
+// "it is the address of the server". Reserve, Lease and ReserveStatic fail
+// for an excluded address with an error that wraps lease.ErrAddressExcluded
+// and gives the reason. A client may still have a lease or a reservation of
+// the address, from before it was excluded: Reserve and Lease remove it when
+// they refuse the client, which doesn't use the address anymore once it is
+// refused, and Release and DeleteReservation remove it like the one of any
+// other address. So does Decline, without storing that the address must not
+// be leased for a while, as it isn't leased anyway. Exclusions are kept in
+// memory only, so they must be made again whenever the database is opened.
+// Exclude fails if ip isn't an IPv4 address or is statically reserved.
+func (db *Database) Exclude(ip net.IP, reason string) error {
+	if r, ok := db.static.get(ip); ok {
+		return fmt.Errorf("IP %s is statically reserved for client %s", r.IP, idOf(r.Client))
+	}
+
+	return db.excluded.add(ip, reason)
+}
+
+// ReserveStatic implements lease.StaticReserver. It fails with
+// lease.ErrAddressExcluded for an excluded IP address.
 func (db *Database) ReserveStatic(ctx context.Context, r lease.ReservedAddress) error {
+	if reason, ok := db.excluded.get(r.IP); ok {
+		return fmt.Errorf("%w: %s", lease.ErrAddressExcluded, reason)
+	}
+
 	if err := db.static.add(r); err != nil {
 		return err
 	}
 
-	dhcpLog.With(ctx, db.l).Debugf("statically reserved IP %s for client %s", r.IP, r.HwAddr)
+	l := dhcpLog.With(ctx, db.l)
+	l.Debug().Msgf("statically reserved IP %s for client %s", r.IP, r.HwAddr)
 
 	return nil
 }
@@ -239,7 +300,8 @@ func (db *Database) takeOver(ctx context.Context, ip net.IP, existing, id lease.
 		return err
 	}
 
-	dhcpLog.With(ctx, db.l).Debugf("removing expired entry of IP %s for client %s", ip, existing)
+	l := dhcpLog.With(ctx, db.l)
+	l.Debug().Msgf("removing expired entry of IP %s for client %s", ip, existing)
 
 	return db.deleteEntry(ctx, ip, existing)
 }
@@ -269,14 +331,14 @@ func (a *storedAddress) reserve(ctx context.Context, cli lease.Client) error {
 
 	existing, leased, expiration, err := db.store.FindByIP(ctx, ip)
 	if err != nil && !IsNotFound(err) {
-		l.Debugf("failed to query IP storage for %s: %s", ip, err.Error())
+		l.Debug().Msgf("failed to query IP storage for %s: %s", ip, err.Error())
 		return err
 	}
 
 	if err == nil && existing != id {
 		// IP address either leased or reserved for a different client
 		if time.Now().Before(expiration) {
-			l.Debugf("address %s already reserved for %s", ip, existing)
+			l.Debug().Msgf("address %s already reserved for %s", ip, existing)
 			return lease.ErrAddressReserved
 		}
 
@@ -293,15 +355,15 @@ func (a *storedAddress) reserve(ctx context.Context, cli lease.Client) error {
 		//
 		if time.Now().After(expiration) {
 			if !leased {
-				l.Debugf("updating expired reservation for %s", ip)
+				l.Debug().Msgf("updating expired reservation for %s", ip)
 				if err := db.store.Update(ctx, ip, id, false, time.Now().Add(time.Minute)); err != nil {
 					return err
 				}
 			} else {
-				l.Warnf("Reserving already leased IP address %s for client %s", ip.String(), cli.String())
+				l.Warn().Msgf("Reserving already leased IP address %s for client %s", ip.String(), cli.String())
 			}
 		} else {
-			l.Debugf("IP %s already reserved for %s", ip.String(), id)
+			l.Debug().Msgf("IP %s already reserved for %s", ip.String(), id)
 		}
 
 		return nil
@@ -318,7 +380,7 @@ func (a *storedAddress) leaseTo(ctx context.Context, cli lease.Client, leaseTime
 
 	existing, leased, expiration, err := db.store.FindByIP(ctx, ip)
 	if err != nil && !IsNotFound(err) {
-		l.Errorf("failed to query lease storage for %s: %s", ip.String(), err.Error())
+		l.Error().Msgf("failed to query lease storage for %s: %s", ip.String(), err.Error())
 		return 0, err
 	}
 
@@ -332,11 +394,11 @@ func (a *storedAddress) leaseTo(ctx context.Context, cli lease.Client, leaseTime
 			remaining := time.Until(expiration)
 			if !leased || renew || remaining < time.Second {
 				newExpiration := time.Now().Add(leaseTime)
-				l.Debugf("updating existing lease for IP %s (expiration=%s new-expiration=%s)", ip.String(), expiration, newExpiration)
+				l.Debug().Msgf("updating existing lease for IP %s (expiration=%s new-expiration=%s)", ip.String(), expiration, newExpiration)
 				return leaseTime, db.store.Update(ctx, ip, id, true, newExpiration)
 			}
 
-			l.Debugf("using existing lease for IP %s", ip.String())
+			l.Debug().Msgf("using existing lease for IP %s", ip.String())
 
 			return remaining, nil
 		}
@@ -344,12 +406,12 @@ func (a *storedAddress) leaseTo(ctx context.Context, cli lease.Client, leaseTime
 		// IP address already leased for a different client
 		// we must not overwrite it if it's still valid
 		if time.Now().Before(expiration) {
-			l.Debugf("IP %s already leased for client %s", ip.String(), existing)
+			l.Debug().Msgf("IP %s already leased for client %s", ip.String(), existing)
 			return 0, lease.ErrAddressReserved
 		}
 
 		// IP lease already expired so we can take it over
-		l.Infof("IP %s entry for client %s expired, overwritting (leased = %v)", ip, existing, leased)
+		l.Info().Msgf("IP %s entry for client %s expired, overwritting (leased = %v)", ip, existing, leased)
 		if err := db.takeOver(ctx, ip, existing, id); err != nil {
 			return 0, err
 		}
@@ -358,10 +420,10 @@ func (a *storedAddress) leaseTo(ctx context.Context, cli lease.Client, leaseTime
 	}
 
 	if err := db.store.Create(ctx, ip, id, true, time.Now().Add(leaseTime)); err != nil {
-		l.Errorf("failed to lease IP %s for client %s: %s", ip.String(), id, err.Error())
+		l.Error().Msgf("failed to lease IP %s for client %s: %s", ip.String(), id, err.Error())
 		return 0, err
 	}
-	l.Debugf("leased IP %s for client %s", ip.String(), id)
+	l.Debug().Msgf("leased IP %s for client %s", ip.String(), id)
 
 	return leaseTime, nil
 }
@@ -413,6 +475,7 @@ func (a *storedAddress) deleteReservation(ctx context.Context, cli *lease.Client
 var (
 	_ lease.Database       = (*Database)(nil)
 	_ lease.StaticReserver = (*Database)(nil)
+	_ lease.ClientFinder   = (*Database)(nil)
 	_ addressHandler       = (*storedAddress)(nil)
 	_ addressHandler       = (*staticAddress)(nil)
 )

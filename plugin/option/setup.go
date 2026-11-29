@@ -22,9 +22,8 @@ func (Plugin) CaddyModule() caddy.ModuleInfo {
 }
 
 // Provision parses the configured options.
-func (p *Plugin) Provision(ctx caddy.Context) error {
+func (p *Plugin) Provision(caddy.Context) error {
 	p.Options = make(map[dhcpv4.OptionCode]dhcpv4.OptionValue)
-	p.L = ctx.Logger().Sugar()
 
 	for _, o := range p.OptionsRaw {
 		if err := p.parseOption(o.Name, o.Values); err != nil {

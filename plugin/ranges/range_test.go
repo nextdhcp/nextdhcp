@@ -13,7 +13,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
-	"go.uber.org/zap"
 )
 
 // TestRangeValidation checks that ranges must be of IPv4 addresses and must
@@ -55,7 +54,6 @@ func TestRangeValidation(t *testing.T) {
 func TestFindUnboundAddrWithoutHardwareAddress(t *testing.T) {
 	p := &RangePlugin{
 		Ranges: iprange.IPRanges{{Start: net.IP{10, 0, 0, 1}, End: net.IP{10, 0, 0, 100}}},
-		L:      zap.NewNop().Sugar(),
 	}
 
 	for _, requested := range []net.IP{nil, {10, 0, 0, 5}} {

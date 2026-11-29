@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -11,22 +12,19 @@ import (
 	"github.com/google/gopacket/layers"
 	"github.com/insomniacslk/dhcp/dhcpv4"
 	"github.com/mdlayher/packet"
+	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
 )
 
-type nopLogger struct{}
-
-func (nopLogger) Debugf(string, ...interface{}) {}
-func (nopLogger) Infof(string, ...interface{})  {}
-func (nopLogger) Warnf(string, ...interface{})  {}
-func (nopLogger) Errorf(string, ...interface{}) {}
-
 // fakeRawConn stands in for the AF_PACKET socket. It records the frames
-// written to it, and once closed its reads fail with an error that is not
+// written to it. Its reads fail with readErrs, in order, and then block
+// until it is closed, when they fail with an error that is not
 // net.ErrClosed, as they do on a closed packet.Conn.
 type fakeRawConn struct {
 	closeOnce sync.Once
 	closed    chan struct{}
+
+	readErrs []error
 
 	mu     sync.Mutex
 	frames [][]byte
@@ -38,6 +36,13 @@ func newFakeRawConn() *fakeRawConn {
 }
 
 func (f *fakeRawConn) ReadFrom([]byte) (int, net.Addr, error) {
+	if len(f.readErrs) > 0 {
+		err := f.readErrs[0]
+		f.readErrs = f.readErrs[1:]
+
+		return 0, nil, err
+	}
+
 	<-f.closed
 	return 0, nil, errors.New("use of closed file")
 }
@@ -89,7 +94,7 @@ func listenWithFakeRaw(t *testing.T, ip net.IP, iface *net.Interface) (*DHCPConn
 		return raw, nil
 	})
 
-	conn, err := ListenDHCP(nopLogger{}, ip, iface)
+	conn, err := ListenDHCP(zerolog.Nop(), ip, iface)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = conn.Close() })
 
@@ -103,7 +108,7 @@ func TestDHCPConnCloseReturns(t *testing.T) {
 		return net.ListenPacket("udp4", "127.0.0.1:0")
 	})
 
-	conn, err := ListenDHCP(nopLogger{}, net.IPv4(127, 0, 0, 1), &net.Interface{Name: "test"})
+	conn, err := ListenDHCP(zerolog.Nop(), net.IPv4(127, 0, 0, 1), &net.Interface{Name: "test"})
 	require.NoError(t, err)
 
 	done := make(chan error, 1)
@@ -132,7 +137,7 @@ func TestListenDHCPClosesUDPOnRawError(t *testing.T) {
 		return nil, rawErr
 	}
 
-	_, err := ListenDHCP(nopLogger{}, net.IPv4(127, 0, 0, 1), &net.Interface{Name: "test"})
+	_, err := ListenDHCP(zerolog.Nop(), net.IPv4(127, 0, 0, 1), &net.Interface{Name: "test"})
 	require.ErrorIs(t, err, rawErr)
 
 	// Closing the UDP socket again only reports net.ErrClosed if ListenDHCP
@@ -257,4 +262,48 @@ func TestDHCPConnReadFromAfterCloseReturnsErrClosed(t *testing.T) {
 
 	_, _, err := conn.ReadFrom(make([]byte, 4096))
 	require.ErrorIs(t, err, net.ErrClosed)
+}
+
+// TestDHCPConnReadFromInterfaceDown checks that ReadFrom keeps reading when
+// the AF_PACKET socket reports that its interface was taken down, as the
+// socket receives again once the interface is up, and that it fails if the
+// interface is gone.
+func TestDHCPConnReadFromInterfaceDown(t *testing.T) {
+	origLookup, origDelay := interfaceByIndex, netDownDelay
+	t.Cleanup(func() { interfaceByIndex, netDownDelay = origLookup, origDelay })
+	netDownDelay = 0
+
+	iface := &net.Interface{Index: 7, Name: "test"}
+	netDown := &net.OpError{Op: "read", Net: "packet", Err: syscall.ENETDOWN}
+	readFailed := errors.New("read failed")
+
+	// read reads from a DHCPConn whose socket first reports that the network
+	// is down, and then fails to read
+	read := func(t *testing.T) error {
+		t.Helper()
+
+		conn, raw := listenWithFakeRaw(t, net.IPv4(127, 0, 0, 1), iface)
+		raw.readErrs = []error{netDown, readFailed}
+
+		_, _, err := conn.ReadFrom(make([]byte, 4096))
+
+		return err
+	}
+
+	t.Run("down", func(t *testing.T) {
+		interfaceByIndex = func(index int) (*net.Interface, error) {
+			require.Equal(t, 7, index)
+			return &net.Interface{Index: 7, Name: "test"}, nil
+		}
+
+		require.ErrorIs(t, read(t), readFailed)
+	})
+
+	t.Run("removed", func(t *testing.T) {
+		interfaceByIndex = func(int) (*net.Interface, error) {
+			return nil, errors.New("no such network interface")
+		}
+
+		require.ErrorIs(t, read(t), syscall.ENETDOWN)
+	})
 }

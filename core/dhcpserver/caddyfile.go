@@ -9,7 +9,9 @@ import (
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/caddyconfig"
 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
+	"github.com/nextdhcp/nextdhcp/core/log/caddylog"
 	"github.com/nextdhcp/nextdhcp/core/utils/iface"
+	"github.com/rs/zerolog"
 )
 
 // DefaultConfigFile is the name of the Dhcpfile that is loaded if no other
@@ -32,9 +34,19 @@ func (Adapter) Adapt(body []byte, options map[string]any) ([]byte, []caddyconfig
 		filename = DefaultConfigFile
 	}
 
-	serverBlocks, err := caddyfile.Parse(filename, body)
-	if err != nil {
-		return nil, nil, err
+	// The parser fails to read a file without content, with a bare "EOF"
+	var serverBlocks []caddyfile.ServerBlock
+	if len(body) > 0 {
+		var err error
+		if serverBlocks, err = caddyfile.Parse(filename, body); err != nil {
+			return nil, nil, err
+		}
+	}
+
+	// Without a server block, NextDHCP would run without serving a subnet,
+	// and reloading such a Dhcpfile would stop serving all subnets
+	if len(serverBlocks) == 0 {
+		return nil, nil, fmt.Errorf("%s configures no subnet to serve", filename)
 	}
 
 	cfg, warnings, err := ServerType{}.Setup(serverBlocks, options)
@@ -70,6 +82,10 @@ func (ServerType) Setup(serverBlocks []caddyfile.ServerBlock, _ map[string]any) 
 			},
 		},
 	}
+
+	// NextDHCP logs with zerolog, which also logs what Caddy logs. The log
+	// directive sets another level.
+	caddylog.Configure(cfg, zerolog.InfoLevel)
 
 	app := new(App)
 	for i, sb := range serverBlocks {

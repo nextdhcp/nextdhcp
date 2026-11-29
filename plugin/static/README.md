@@ -14,7 +14,7 @@ draft: false
 
 The *static* plugin allows configuration of static IP address based on the MAC address of the requesting client.
 
-The IP addresses are reserved for their clients in the lease database, so other plugins, like [*range*](../ranges), never lease them to other clients, even if they are part of one of their ranges.
+The IP addresses are reserved for their clients in the lease database, so other plugins, like [*range*](../ranges), never lease them to other clients, even if they are part of one of their ranges. The address of the server itself and the network and broadcast addresses of the subnet can't be assigned to a client: NextDHCP fails to load a Dhcpfile that does.
 
 The lease database may hold another client's lease of a static IP address that hasn't expired, for example from *range* before the address was made static, or because the address was assigned to another client in the configuration. Then, when the client the address is assigned to asks for an address, NextDHCP checks whether a device on the subnet still uses the address, by asking for its hardware address with ARP requests. If no device answers within about a second, for example because the client replaced the device that had the address, the other client's lease ends, and the client gets its static address at once. Otherwise, the address isn't given to its client while that lease lasts, so that two clients don't use it at the same time. The lease ends when the other client asks for the address again, for example to renew its lease, which it is refused, or when the lease expires. Until then, the client is served like any other, for example by *range*, which may give it another address, and it moves to its static address when it next renews.
 

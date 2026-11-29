@@ -18,7 +18,18 @@ an address (i.e. in RENEWING state) it will get the very same address assigned. 
 not able to find a suitable address the next plugin will be called. Typically, the `range` plugin should
 be one of the last plugins used. This plugin may be specified multiple times per DHCP server block.
 IP addresses that the [*static*](../static) plugin of the server block assigns to clients are never
-leased to other clients.
+leased to other clients. Neither are the address of the server itself and the network and broadcast
+addresses of the subnet, which a range may include.
+
+A client that reboots asks to keep the address it had, without naming a server. NextDHCP only answers
+it if the lease database has a record of the client, as RFC 2131 requires: it acknowledges the address
+if the client still has it, and refuses it with a DHCPNAK if the client has another one. If NextDHCP
+has no record of the client, it doesn't answer at all, and logs a warning, as another DHCP server on
+the network may have leased the address to the client. The client then asks for a new address once it
+stops waiting for an answer, which takes a few seconds or more, depending on the client. That's the
+case for every client that reboots after the leases were lost, for example after NextDHCP restarted
+or reloaded its configuration with the `memory` database driver. A client that asks for an address
+of another network is always refused.
 
 A client releases its address with a DHCPRELEASE message. A client that finds that another device on
 the network already uses the address it was given declines it with a DHCPDECLINE message. The address is

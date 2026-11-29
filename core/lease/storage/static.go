@@ -74,10 +74,8 @@ func (s *staticReservations) add(r lease.ReservedAddress) error {
 		return nil
 	}
 
-	for other, existing := range s.byIP {
-		if idOf(existing.Client) == id {
-			return fmt.Errorf("client %s already has a static reservation for IP %s", id, other)
-		}
+	if existing, ok := s.find(id); ok {
+		return fmt.Errorf("client %s already has a static reservation for IP %s", id, existing.IP)
 	}
 
 	if s.byIP == nil {
@@ -89,6 +87,27 @@ func (s *staticReservations) add(r lease.ReservedAddress) error {
 	s.byIP[addr] = lease.ReservedAddress{Client: r.Client.Clone(), IP: net.IP(addr.AsSlice())}
 
 	return nil
+}
+
+// find returns the static reservation of the client id, if it has one. The
+// lock must be held.
+func (s *staticReservations) find(id lease.ClientID) (lease.ReservedAddress, bool) {
+	for _, r := range s.byIP {
+		if idOf(r.Client) == id {
+			return r, true
+		}
+	}
+
+	return lease.ReservedAddress{}, false
+}
+
+// forClient returns the static reservation of the client id, if it has one.
+// Callers must not modify it.
+func (s *staticReservations) forClient(id lease.ClientID) (lease.ReservedAddress, bool) {
+	s.lock.RLock()
+	defer s.lock.RUnlock()
+
+	return s.find(id)
 }
 
 // list returns copies of the static reservations.
@@ -126,15 +145,15 @@ func (a *staticAddress) refuseOthers(ctx context.Context, cli lease.Client) erro
 	}
 
 	l := dhcpLog.With(ctx, a.db.l)
-	l.Debugf("IP %s statically reserved for client %s", a.r.IP, owner)
+	l.Debug().Msgf("IP %s statically reserved for client %s", a.r.IP, owner)
 
 	// Database refuses clients without hardware address, whose empty client
 	// ID would delete the entry of any client
 	switch err := a.db.store.Delete(ctx, a.r.IP, id); {
 	case err == nil:
-		l.Infof("removed lease or reservation of IP %s for client %s: the IP is statically reserved for client %s", a.r.IP, id, owner)
+		l.Info().Msgf("removed lease or reservation of IP %s for client %s: the IP is statically reserved for client %s", a.r.IP, id, owner)
 	case !IsNotFound(err) && !errors.Is(err, ErrClientMismatch):
-		l.Errorf("failed to remove lease or reservation of statically reserved IP %s: %s", a.r.IP, err.Error())
+		l.Error().Msgf("failed to remove lease or reservation of statically reserved IP %s: %s", a.r.IP, err.Error())
 	}
 
 	return lease.ErrAddressReserved
@@ -160,11 +179,11 @@ func (a *staticAddress) prepare(ctx context.Context) error {
 
 	l := dhcpLog.With(ctx, a.db.l)
 	if leased && time.Now().Before(expiration) {
-		l.Debugf("static IP %s of client %s is leased to client %s until %s", a.r.IP, owner, existing, expiration)
+		l.Debug().Msgf("static IP %s of client %s is leased to client %s until %s", a.r.IP, owner, existing, expiration)
 		return lease.ErrAddressReserved
 	}
 
-	l.Warnf("removing lease or reservation of IP %s for client %s: the IP is statically reserved for client %s", a.r.IP, existing, owner)
+	l.Warn().Msgf("removing lease or reservation of IP %s for client %s: the IP is statically reserved for client %s", a.r.IP, existing, owner)
 
 	return a.db.deleteEntry(ctx, a.r.IP, existing)
 }
@@ -197,7 +216,8 @@ func (a *staticAddress) leaseTo(ctx context.Context, cli lease.Client, leaseTime
 	otherIP, _, _, err := a.db.store.FindByID(ctx, id)
 	switch {
 	case err == nil && !otherIP.Equal(a.r.IP):
-		dhcpLog.With(ctx, a.db.l).Infof("removing lease or reservation of IP %s for client %s: the client leases its static IP %s", otherIP, id, a.r.IP)
+		l := dhcpLog.With(ctx, a.db.l)
+		l.Info().Msgf("removing lease or reservation of IP %s for client %s: the client leases its static IP %s", otherIP, id, a.r.IP)
 
 		if err := a.db.deleteEntry(ctx, otherIP, id); err != nil {
 			return 0, err
@@ -235,7 +255,8 @@ func (a *staticAddress) release(ctx context.Context, cli *lease.Client) error {
 		return nil
 	}
 
-	dhcpLog.With(ctx, a.db.l).Infof("removing lease or reservation of IP %s for client %s: the IP is statically reserved for client %s", a.r.IP, existing, owner)
+	l := dhcpLog.With(ctx, a.db.l)
+	l.Info().Msgf("removing lease or reservation of IP %s for client %s: the IP is statically reserved for client %s", a.r.IP, existing, owner)
 
 	return a.db.deleteEntry(ctx, a.r.IP, existing)
 }

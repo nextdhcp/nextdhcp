@@ -54,6 +54,21 @@ func Inform(msg *dhcpv4.DHCPv4) bool {
 	return msg.MessageType() == dhcpv4.MessageTypeInform
 }
 
+// Rebooting checks if msg is the DHCPREQUEST of a client in the INIT-REBOOT
+// state, which asks whether the address it remembers is still its own: it
+// names no server, unlike the DHCPREQUEST for an address that a server
+// offered, and has the address as requested IP address, not as client IP
+// address like the DHCPREQUEST that renews a lease (RFC 2131, section 4.3.2).
+func Rebooting(msg *dhcpv4.DHCPv4) bool {
+	return Request(msg) && !ipSet(msg.ServerIdentifier()) && ipSet(msg.RequestedIPAddress()) && !ipSet(msg.ClientIPAddr)
+}
+
+// ipSet reports whether a message has ip: whether it's neither missing nor
+// the unspecified address.
+func ipSet(ip net.IP) bool {
+	return ip != nil && !ip.IsUnspecified()
+}
+
 // PeerKey is the key used to associate a net.Addr with a
 // context.Context
 type PeerKey struct{}

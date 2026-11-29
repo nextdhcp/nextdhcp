@@ -10,6 +10,7 @@ import (
 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
 	"github.com/nextdhcp/nextdhcp/core/dhcpserver"
 	"github.com/nextdhcp/nextdhcp/core/lease"
+	"github.com/nextdhcp/nextdhcp/core/log/caddylog"
 	"github.com/nextdhcp/nextdhcp/plugin"
 )
 
@@ -42,7 +43,7 @@ func (s *Plugin) Provision(ctx caddy.Context) error {
 		return fmt.Errorf("static requires a lease database with static reservations, which %T doesn't support", s.Config.Database)
 	}
 
-	s.L = ctx.Logger().Sugar()
+	s.L = caddylog.Logger(ctx)
 
 	// ServeDHCP looks clients up by the canonical (lower case) form of their
 	// MAC address, so store the addresses by that form
@@ -104,7 +105,7 @@ func setupStatic(h dhcpserver.Helper) (caddy.Module, error) {
 // server block.
 func (s *Plugin) UnmarshalCaddyfile(c *caddyfile.Dispenser) error {
 	addr := make(map[string]net.IP)
-	ips := make(map[string]struct{})
+	ips := make(map[string]string) // the client of each IP address
 
 	for c.Next() {
 		if !c.NextArg() {
@@ -129,12 +130,12 @@ func (s *Plugin) UnmarshalCaddyfile(c *caddyfile.Dispenser) error {
 			return fmt.Errorf("static IP address %s has already been configured for client %s", e.String(), key)
 		}
 
-		if _, ok := ips[ip.String()]; ok {
-			return fmt.Errorf("IP %s already used for client %s", ip, key)
+		if other, ok := ips[ip.String()]; ok {
+			return fmt.Errorf("IP %s already used for client %s", ip, other)
 		}
 
 		addr[key] = ip
-		ips[ip.String()] = struct{}{}
+		ips[ip.String()] = key
 	}
 
 	s.Addresses = addr

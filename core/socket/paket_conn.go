@@ -1,16 +1,18 @@
 package socket
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/insomniacslk/dhcp/dhcpv4"
 	"github.com/mdlayher/packet"
-	"github.com/nextdhcp/nextdhcp/core/log"
 	interfaces "github.com/nextdhcp/nextdhcp/core/utils/iface"
+	"github.com/rs/zerolog"
 )
 
 var (
@@ -26,11 +28,19 @@ var (
 			Port: port,
 		})
 	}
+
+	// interfaceByIndex looks up the interface of a DHCPConn that reported
+	// that the network is down. Tests replace it.
+	interfaceByIndex = net.InterfaceByIndex
+
+	// netDownDelay is how long ReadFrom waits before it reads again from an
+	// interface that is down, so that it never spins on that error.
+	netDownDelay = time.Second
 )
 
 // ListenDHCP starts listening for DHCP requests on the given IP and interface
 // It opens a UDP and a AF_PACKET socket for communication
-func ListenDHCP(l log.Logger, ip net.IP, iface *net.Interface) (net.PacketConn, error) {
+func ListenDHCP(l zerolog.Logger, ip net.IP, iface *net.Interface) (net.PacketConn, error) {
 	// If not interface is provided try to lookup the correct one
 	if iface == nil {
 		var err error
@@ -74,7 +84,7 @@ type DHCPConn struct {
 	ip     net.IP         // the listening IP for the udp PacketConn
 	wg     sync.WaitGroup
 	closed atomic.Bool // set once Close has been called
-	l      log.Logger
+	l      zerolog.Logger
 }
 
 // Close will close both the UDP and the AF_PACKET socket and
@@ -128,9 +138,28 @@ func (p *DHCPConn) ReadFrom(b []byte) (int, net.Addr, error) {
 				return 0, nil, &net.OpError{Op: "read", Net: "packet", Source: p.raw.LocalAddr(), Err: net.ErrClosed}
 			}
 
+			// The AF_PACKET socket reports once that its interface was
+			// taken down, and receives again when the interface is up
+			// again. So keep reading, unless the interface is gone: a
+			// socket of a removed interface never receives again.
+			if errors.Is(err, syscall.ENETDOWN) && p.ifaceExists() {
+				p.l.Warn().Msgf("[socket] interface %s is down: receiving requests again once it is up", p.iface.Name)
+				time.Sleep(netDownDelay)
+
+				continue
+			}
+
 			return 0, nil, err
 		}
 	}
+}
+
+// ifaceExists reports whether the interface the AF_PACKET socket is bound to
+// still exists.
+func (p *DHCPConn) ifaceExists() bool {
+	ifc, err := interfaceByIndex(p.iface.Index)
+
+	return err == nil && ifc.Name == p.iface.Name
 }
 
 // WriteTo sends a packet to the given addr. If addr is a *Addr the AF_PACKET
@@ -151,7 +180,7 @@ func (p *DHCPConn) WriteTo(b []byte, addr net.Addr) (int, error) {
 			srcMAC = r.Local.MAC
 		}
 
-		p.l.Debugf("[socket] sending directed (raw) unicast %s (%s) -> %s (%s)", srcIP, srcMAC, r.IP, r.MAC)
+		p.l.Debug().Msgf("[socket] sending directed (raw) unicast %s (%s) -> %s (%s)", srcIP, srcMAC, r.IP, r.MAC)
 
 		// FIXME(ppacher): Ports are currenty hardcoded in PreparePacket
 		payload, err := PreparePacket(srcMAC, srcIP, r.MAC, r.IP, b)
@@ -170,7 +199,7 @@ func (p *DHCPConn) WriteTo(b []byte, addr net.Addr) (int, error) {
 		return len(b), nil
 	}
 
-	p.l.Debugf("[socket] sending (routed) UDP response %s -> %s", p.udp.LocalAddr(), addr)
+	p.l.Debug().Msgf("[socket] sending (routed) UDP response %s -> %s", p.udp.LocalAddr(), addr)
 	return p.udp.WriteTo(b, addr)
 }
 

@@ -15,7 +15,7 @@ import (
 	"github.com/insomniacslk/dhcp/dhcpv4"
 	"github.com/nextdhcp/nextdhcp/core/dhcpserver"
 	"github.com/nextdhcp/nextdhcp/core/lease"
-	"github.com/nextdhcp/nextdhcp/core/log"
+	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -80,6 +80,10 @@ type fakeConn struct {
 	closed    chan struct{}
 	closeErr  error // returned by ReadFrom once closed, instead of net.ErrClosed
 	closeOnce sync.Once
+
+	// served waits until the server that serves the connection served the
+	// requests it read so far. startAppWithConn sets it
+	served func()
 }
 
 func newFakeConn() *fakeConn {
@@ -160,15 +164,16 @@ const servingDhcpfile = `
 `
 
 // bind sends a DISCOVER for client and a REQUEST for the address the server
-// offers, and returns the offer and the server's response to the request.
-func (c *fakeConn) bind(t *testing.T, client net.HardwareAddr) (offer, ack *dhcpv4.DHCPv4) {
+// offers, both with the modifiers applied, and returns the offer and the
+// server's response to the request.
+func (c *fakeConn) bind(t *testing.T, client net.HardwareAddr, modifiers ...dhcpv4.Modifier) (offer, ack *dhcpv4.DHCPv4) {
 	t.Helper()
 
-	discover, err := dhcpv4.NewDiscovery(client)
+	discover, err := dhcpv4.NewDiscovery(client, modifiers...)
 	require.NoError(t, err)
 
 	offer = c.exchange(t, discover)
-	request, err := dhcpv4.NewRequestFromOffer(offer)
+	request, err := dhcpv4.NewRequestFromOffer(offer, modifiers...)
 	require.NoError(t, err)
 
 	return offer, c.exchange(t, request)
@@ -200,9 +205,9 @@ func (c *fakeConn) renew(t *testing.T, client net.HardwareAddr, ip net.IP) *dhcp
 	return c.exchange(t, renew)
 }
 
-// request sends a REQUEST of client for ip, like a client that reboots, and
-// returns the server's response.
-func (c *fakeConn) request(t *testing.T, client net.HardwareAddr, ip net.IP) *dhcpv4.DHCPv4 {
+// rebootRequest returns the REQUEST of client for ip, the address it
+// remembers when it reboots: it names no server.
+func rebootRequest(t *testing.T, client net.HardwareAddr, ip net.IP) *dhcpv4.DHCPv4 {
 	t.Helper()
 
 	request, err := dhcpv4.NewDiscovery(client,
@@ -211,14 +216,65 @@ func (c *fakeConn) request(t *testing.T, client net.HardwareAddr, ip net.IP) *dh
 	)
 	require.NoError(t, err)
 
-	return c.exchange(t, request)
+	return request
+}
+
+// request sends a REQUEST of client for ip, like a client that reboots, and
+// returns the server's response.
+func (c *fakeConn) request(t *testing.T, client net.HardwareAddr, ip net.IP) *dhcpv4.DHCPv4 {
+	t.Helper()
+
+	return c.exchange(t, rebootRequest(t, client, ip))
+}
+
+// selectRequest returns the REQUEST of client for ip that selects the server
+// with the address 127.0.0.1, like the one for an address the server
+// offered.
+func selectRequest(t *testing.T, client net.HardwareAddr, ip net.IP) *dhcpv4.DHCPv4 {
+	t.Helper()
+
+	request, err := dhcpv4.NewDiscovery(client,
+		dhcpv4.WithMessageType(dhcpv4.MessageTypeRequest),
+		dhcpv4.WithOption(dhcpv4.OptServerIdentifier(net.IP{127, 0, 0, 1})),
+		dhcpv4.WithOption(dhcpv4.OptRequestedIPAddress(ip)),
+	)
+	require.NoError(t, err)
+
+	return request
+}
+
+// ignored sends req to the server, and checks that the server doesn't
+// respond to it.
+func (c *fakeConn) ignored(t *testing.T, req *dhcpv4.DHCPv4) {
+	t.Helper()
+
+	c.send(t, req, net.IPv4zero)
+
+	// The server serves each request it read on its own. It read req once
+	// it reads again, which a timeout ends, so wait until it served req
+	select {
+	case c.readErrs <- &net.OpError{Op: "read", Net: "fake", Err: os.ErrDeadlineExceeded}:
+	case <-time.After(5 * time.Second):
+		t.Fatal("server didn't read again")
+	}
+
+	require.NotNil(t, c.served, "the connection isn't served by a server of startAppWithConn")
+	c.served()
+
+	select {
+	case p := <-c.responses:
+		resp, err := dhcpv4.FromBytes(p.payload)
+		require.NoError(t, err)
+		t.Fatalf("server responded to the %s with a %s", req.MessageType(), resp.MessageType())
+	default:
+	}
 }
 
 // TestServe serves DISCOVER and REQUEST messages with an app adapted from a
 // Dhcpfile, through a connection that doesn't need raw socket privileges.
 func TestServe(t *testing.T) {
 	conn := newFakeConn()
-	app := provisionApp(t, servingDhcpfile, func(_ log.Logger, ip net.IP, ifc *net.Interface) (net.PacketConn, error) {
+	app := provisionApp(t, servingDhcpfile, func(_ zerolog.Logger, ip net.IP, ifc *net.Interface) (net.PacketConn, error) {
 		assert.Equal(t, "127.0.0.1", ip.String())
 		assert.Equal(t, "lo", ifc.Name)
 		return conn, nil
@@ -284,7 +340,7 @@ func TestServe(t *testing.T) {
 
 // provisionApp provisions an app adapted from dhcpfile, whose servers open
 // their connection with listen. The app is cleaned up when the test ends.
-func provisionApp(t *testing.T, dhcpfile string, listen func(log.Logger, net.IP, *net.Interface) (net.PacketConn, error)) *dhcpserver.App {
+func provisionApp(t *testing.T, dhcpfile string, listen func(zerolog.Logger, net.IP, *net.Interface) (net.PacketConn, error)) *dhcpserver.App {
 	t.Helper()
 
 	t.Cleanup(dhcpserver.SetListenDHCP(listen))
@@ -318,12 +374,14 @@ func startApp(t *testing.T, dhcpfile string) *fakeConn {
 func startAppWithConn(t *testing.T, dhcpfile string, conn *fakeConn) *dhcpserver.App {
 	t.Helper()
 
-	app := provisionApp(t, dhcpfile, func(log.Logger, net.IP, *net.Interface) (net.PacketConn, error) {
+	app := provisionApp(t, dhcpfile, func(zerolog.Logger, net.IP, *net.Interface) (net.PacketConn, error) {
 		return conn, nil
 	})
 
 	require.NoError(t, app.Start())
 	t.Cleanup(func() { assert.NoError(t, app.Stop()) })
+
+	conn.served = app.Servers[0].WaitServed
 
 	return app
 }
@@ -368,14 +426,12 @@ func TestStaticAddressReserved(t *testing.T) {
 		conn := startApp(t, fmt.Sprintf(dhcpfile, "memory", static))
 
 		// other clients can't request the static address
-		request, err := dhcpv4.NewDiscovery(otherClient,
-			dhcpv4.WithMessageType(dhcpv4.MessageTypeRequest),
-			dhcpv4.WithOption(dhcpv4.OptRequestedIPAddress(net.IP{127, 0, 0, 10})),
-		)
-		require.NoError(t, err)
-
-		nak := conn.exchange(t, request)
+		nak := conn.exchange(t, selectRequest(t, otherClient, net.IP{127, 0, 0, 10}))
 		assert.Equal(t, dhcpv4.MessageTypeNak, nak.MessageType())
+
+		// The server doesn't answer one that says that it had the address
+		// before it rebooted: the server has no record of that client
+		conn.ignored(t, rebootRequest(t, thirdClient, net.IP{127, 0, 0, 10}))
 
 		conn.leaseAddress(t, staticClient, "127.0.0.10")
 	})
@@ -530,7 +586,7 @@ func TestStaticAddressReserved(t *testing.T) {
 
 		// NextDHCP fails to start with the address assigned to a client
 		require.True(t, t.Run("static", func(t *testing.T) {
-			app := provisionApp(t, fmt.Sprintf(dhcpfile, database, static), func(log.Logger, net.IP, *net.Interface) (net.PacketConn, error) {
+			app := provisionApp(t, fmt.Sprintf(dhcpfile, database, static), func(zerolog.Logger, net.IP, *net.Interface) (net.PacketConn, error) {
 				return nil, assert.AnError
 			})
 			assert.ErrorIs(t, app.Start(), assert.AnError)
@@ -846,7 +902,7 @@ func TestStartFailure(t *testing.T) {
 lo {
 	database memory
 }
-`, func(log.Logger, net.IP, *net.Interface) (net.PacketConn, error) {
+`, func(zerolog.Logger, net.IP, *net.Interface) (net.PacketConn, error) {
 		calls++
 		if calls == 1 {
 			return first, nil
@@ -905,8 +961,12 @@ func TestNoHardwareAddress(t *testing.T) {
 	ip := net.IP{127, 0, 0, 100}
 
 	for range 2 {
-		assert.Equal(t, dhcpv4.MessageTypeNak, conn.request(t, net.HardwareAddr{}, ip).MessageType())
+		nak := conn.exchange(t, selectRequest(t, net.HardwareAddr{}, ip))
+		assert.Equal(t, dhcpv4.MessageTypeNak, nak.MessageType())
 	}
+
+	// the server has no record of such a client
+	conn.ignored(t, rebootRequest(t, net.HardwareAddr{}, ip))
 
 	// the address is still free
 	conn.leaseAddress(t, net.HardwareAddr{0x00, 0xaa, 0xbb, 0xcc, 0xdd, 0x01}, ip.String())

@@ -12,6 +12,7 @@ import (
 	"github.com/google/gopacket"
 	"github.com/google/gopacket/layers"
 	"github.com/mdlayher/packet"
+	interfaces "github.com/nextdhcp/nextdhcp/core/utils/iface"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -290,6 +291,17 @@ func TestProbeARP(t *testing.T) {
 		assert.ErrorIs(t, err, context.Canceled)
 	})
 
+	t.Run("own address", func(t *testing.T) {
+		// this host uses the address it asks from, which no ARP request
+		// shows: it doesn't answer its own requests
+		opened := stubARPListener(t, &fakeARPConn{}, nil)
+
+		used, err := ProbeARP(ctx, iface, serverIP, serverIP)
+		require.NoError(t, err)
+		assert.True(t, used)
+		assert.Empty(t, *opened)
+	})
+
 	t.Run("not IPv4", func(t *testing.T) {
 		opened := stubARPListener(t, &fakeARPConn{}, nil)
 
@@ -319,4 +331,18 @@ func (c *cancelingARPConn) WriteTo(b []byte, addr net.Addr) (int, error) {
 	}
 
 	return n, err
+}
+
+// TestUsedByHost checks that every address of an interface counts as used by
+// this host, not only the one that ARP requests are sent from.
+func TestUsedByHost(t *testing.T) {
+	// addresses that are reserved for documentation, so no interface has them
+	src, unassigned := net.ParseIP("192.0.2.1"), net.ParseIP("192.0.2.2")
+
+	loopback := net.IPv4(127, 0, 0, 1)
+	lo, err := interfaces.ByIP(loopback)
+	require.NoError(t, err)
+
+	assert.True(t, usedByHost(lo, src, loopback))
+	assert.False(t, usedByHost(lo, src, unassigned))
 }

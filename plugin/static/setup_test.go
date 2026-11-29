@@ -44,12 +44,13 @@ func TestStaticPluginSetup(t *testing.T) {
 	_, err = makeStaticPlugin(t, "static 00:aa:bb:cc:dd:ee 10.0")
 	assert.Error(t, err)
 
+	// the error names the client that has the address already
 	cfg := `
 	static 00:aa:bb:cc:dd:ee 10.0.0.1
 	static 00:bb:cc:dd:ee:ff 10.0.0.1
 	`
 	_, err = makeStaticPlugin(t, cfg)
-	assert.Error(t, err)
+	assert.EqualError(t, err, "IP 10.0.0.1 already used for client 00:aa:bb:cc:dd:ee")
 
 	cfg = `
 	static 00:aa:bb:cc:dd:ee 10.0.0.1

@@ -6,8 +6,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/nextdhcp/nextdhcp/core/log"
-
 	"github.com/insomniacslk/dhcp/dhcpv4"
 	"github.com/nextdhcp/nextdhcp/core/dhcpserver"
 	"github.com/nextdhcp/nextdhcp/core/option"
@@ -23,7 +21,6 @@ type Plugin struct {
 
 	Next    plugin.Handler                           `json:"-"`
 	Options map[dhcpv4.OptionCode]dhcpv4.OptionValue `json:"-"`
-	L       log.Logger                               `json:"-"`
 }
 
 // OptionConfig configures a DHCP option.
@@ -42,9 +39,10 @@ func (p *Plugin) Name() string {
 }
 
 // ServeDHCP implements the plugin.Handler interface and will add all configured DHCP options
-// if they are requested
+// if they are requested, to the responses to DHCPDISCOVER, DHCPREQUEST and DHCPINFORM messages.
+// A client that has an address configured by other means asks for them with a DHCPINFORM.
 func (p *Plugin) ServeDHCP(ctx context.Context, req, res *dhcpv4.DHCPv4) error {
-	if dhcpserver.Discover(req) || dhcpserver.Request(req) {
+	if dhcpserver.Discover(req) || dhcpserver.Request(req) || dhcpserver.Inform(req) {
 		for code, value := range p.Options {
 			if req.IsOptionRequested(code) {
 				// TODO(ppacher): should we only set the option if no plugin above us already
