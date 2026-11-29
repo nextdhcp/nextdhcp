@@ -17,6 +17,11 @@ requesting them. It provides some common names for well-known options but can
 also be used to configure custom DHCP options. See examples for more information.
 The *option* plugin may be used multiple times per server-block.
 
+A client gets the options it asks for with the address it is offered and leased. A client that has an
+address configured by other means asks for them with a DHCPINFORM message, which NextDHCP answers with a
+DHCPACK that has the options, and the subnet mask if asked for, but no lease time parameters, even if
+they are configured here: the address of such a client isn't leased.
+
 ## Syntax
 
 ```

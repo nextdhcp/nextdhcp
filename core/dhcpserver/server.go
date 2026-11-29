@@ -186,6 +186,13 @@ func (s *Server) buildMiddlewareChain(handlers []plugin.Middleware) {
 			return nil
 		}
 
+		// a DHCPINFORM is answered with the parameters that the handlers
+		// set. That's done here, once they all set theirs, and before they
+		// read the response on the way back
+		if Inform(req) {
+			return s.acknowledgeInform(ctx, req, res)
+		}
+
 		l.Info().Msgf("%s from %s not handled. dropping", req.MessageType().String(), peer)
 		return ErrNoResponse
 	}
@@ -472,6 +479,50 @@ func (s *Server) ignoreReboot(ctx context.Context, req *dhcpv4.DHCPv4) error {
 	l.Warn().Msgf("not answering the DHCPREQUEST of rebooting client %s for IP %s: the server has no record of the client, which another DHCP server may have leased the address to", req.ClientHWAddr, req.RequestedIPAddress())
 
 	return ErrNoResponse
+}
+
+// leaseTimeOptions are the lease time parameters, which a DHCPACK that
+// answers a DHCPINFORM must not have (RFC 2131, section 3.4 and table 3).
+var leaseTimeOptions = []dhcpv4.OptionCode{
+	dhcpv4.OptionIPAddressLeaseTime,
+	dhcpv4.OptionRenewTimeValue,
+	dhcpv4.OptionRebindingTimeValue,
+}
+
+// acknowledgeInform makes res the DHCPACK for req, the DHCPINFORM of a client
+// that has an address configured by other means and asks for the other
+// parameters, which the handlers set (RFC 2131, sections 3.4 and 4.3.5). No
+// address is allocated, and no lease is looked up: the DHCPACK has neither
+// an address in yiaddr nor lease time parameters, even if a handler set
+// them. It has the subnet mask if the client asks for it, like the responses
+// of the range and static plugins, and is sent directly to the address of
+// the client, which the DHCPINFORM has in ciaddr.
+//
+// The server checks that address for consistency, as the RFC suggests: a
+// DHCPINFORM whose ciaddr is zero or not an address of the subnet gets no
+// response, and a warning is logged. A DHCPNAK only answers a DHCPREQUEST.
+func (s *Server) acknowledgeInform(ctx context.Context, req, res *dhcpv4.DHCPv4) error {
+	l := log.With(ctx, s.logger)
+
+	if !ipSet(req.ClientIPAddr) || !s.Network.Contains(req.ClientIPAddr) {
+		l.Warn().Msgf("ignoring DHCPINFORM of %s: its client address %s is not an address of subnet %s", req.ClientHWAddr, req.ClientIPAddr, s.Network.String())
+		return ErrNoResponse
+	}
+
+	res.UpdateOption(dhcpv4.OptMessageType(dhcpv4.MessageTypeAck))
+	res.YourIPAddr = net.IPv4zero
+
+	for _, code := range leaseTimeOptions {
+		res.Options.Del(code)
+	}
+
+	if req.IsOptionRequested(dhcpv4.OptionSubnetMask) && !res.Options.Has(dhcpv4.OptionSubnetMask) {
+		res.UpdateOption(dhcpv4.OptSubnetMask(s.Network.Mask))
+	}
+
+	l.Debug().Msgf("acknowledging DHCPINFORM of %s at %s", req.ClientHWAddr, req.ClientIPAddr)
+
+	return nil
 }
 
 // nakOptions are the options that a DHCPNAK may have: those that RFC 2131,

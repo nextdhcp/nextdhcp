@@ -94,4 +94,16 @@ func TestLeaseServeDHCP(t *testing.T) {
 	res.UpdateOption(dhcpv4.OptIPAddressLeaseTime(time.Hour))
 	require.NoError(t, p.ServeDHCP(context.Background(), req, res))
 	assert.Equal(t, time.Hour, res.IPAddressLeaseTime(0))
+
+	// The DHCPACK that answers a DHCPINFORM has no lease time (RFC 2131,
+	// section 4.3.5), as the client's address isn't leased, and messages that
+	// get no response need none
+	for _, mt := range []dhcpv4.MessageType{dhcpv4.MessageTypeInform, dhcpv4.MessageTypeRelease, dhcpv4.MessageTypeDecline} {
+		req.UpdateOption(dhcpv4.OptMessageType(mt))
+
+		res, err = dhcpv4.NewReplyFromRequest(req)
+		require.NoError(t, err)
+		require.NoError(t, p.ServeDHCP(context.Background(), req, res))
+		assert.False(t, res.Options.Has(dhcpv4.OptionIPAddressLeaseTime), "lease time for %s", mt)
+	}
 }

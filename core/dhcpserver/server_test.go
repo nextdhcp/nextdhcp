@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"testing"
+	"time"
 
 	"github.com/insomniacslk/dhcp/dhcpv4"
 	"github.com/nextdhcp/nextdhcp/core/log/logtest"
@@ -66,6 +67,7 @@ func TestUpdateConnectionAddresses(t *testing.T) {
 	}
 
 	for name, tc := range map[string]struct {
+		request   dhcpv4.MessageType // a DHCPREQUEST if not set
 		response  dhcpv4.MessageType
 		ciaddr    net.IP
 		broadcast bool // the broadcast bit of the request
@@ -115,11 +117,31 @@ func TestUpdateConnectionAddresses(t *testing.T) {
 			ciaddr:   ciaddr,
 			to:       broadcast,
 		},
+		// the DHCPACK that answers a DHCPINFORM is sent directly to the
+		// address of the client (RFC 2131, section 4.3.5), and has no yiaddr
+		"ack of inform": {
+			request:  dhcpv4.MessageTypeInform,
+			response: dhcpv4.MessageTypeAck,
+			ciaddr:   ciaddr,
+			to:       ciaddr,
+		},
+		"ack of inform with broadcast bit": {
+			request:   dhcpv4.MessageTypeInform,
+			response:  dhcpv4.MessageTypeAck,
+			ciaddr:    ciaddr,
+			broadcast: true,
+			to:        ciaddr,
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
+			request := tc.request
+			if request == dhcpv4.MessageTypeNone {
+				request = dhcpv4.MessageTypeRequest
+			}
+
 			modifiers := []dhcpv4.Modifier{
 				dhcpv4.WithHwAddr(clientMAC),
-				dhcpv4.WithMessageType(dhcpv4.MessageTypeRequest),
+				dhcpv4.WithMessageType(request),
 			}
 			if tc.ciaddr != nil {
 				modifiers = append(modifiers, dhcpv4.WithClientIP(tc.ciaddr))
@@ -134,12 +156,12 @@ func TestUpdateConnectionAddresses(t *testing.T) {
 			resp, err := dhcpv4.NewReplyFromRequest(req, dhcpv4.WithMessageType(tc.response))
 			require.NoError(t, err)
 
-			if tc.response != dhcpv4.MessageTypeNak {
+			if tc.response != dhcpv4.MessageTypeNak && request != dhcpv4.MessageTypeInform {
 				resp.YourIPAddr = yiaddr
 			}
 
 			// the request was broadcast from the client, which has no
-			// address yet unless it renews
+			// address yet unless it renews or informs
 			srcIP := net.IPv4zero.To4()
 			if tc.ciaddr != nil {
 				srcIP = tc.ciaddr
@@ -197,4 +219,71 @@ func TestSubnetAddresses(t *testing.T) {
 
 	_, _, ok = subnetAddresses(net.IPNet{})
 	assert.False(t, ok)
+}
+
+// TestAcknowledgeInform checks that the DHCPACK for a DHCPINFORM has neither
+// an address in yiaddr nor lease time parameters, also if a handler set them
+// (RFC 2131, section 4.3.5), keeps the other parameters the handlers set, and
+// has the subnet mask if the client asks for it.
+func TestAcknowledgeInform(t *testing.T) {
+	_, network, err := net.ParseCIDR("10.0.0.1/24")
+	require.NoError(t, err)
+
+	srv := &Server{IP: net.IP{10, 0, 0, 1}, Network: *network}
+
+	for name, tc := range map[string]struct {
+		requested []dhcpv4.OptionCode
+		mask      net.IPMask // the subnet mask a handler set
+		expected  string     // the subnet mask of the DHCPACK
+	}{
+		"subnet mask asked for": {
+			requested: []dhcpv4.OptionCode{dhcpv4.OptionSubnetMask, dhcpv4.OptionRouter},
+			expected:  "255.255.255.0",
+		},
+		"subnet mask set by a handler": {
+			requested: []dhcpv4.OptionCode{dhcpv4.OptionSubnetMask, dhcpv4.OptionRouter},
+			mask:      net.CIDRMask(16, 32),
+			expected:  "255.255.0.0",
+		},
+		"subnet mask not asked for": {
+			requested: []dhcpv4.OptionCode{dhcpv4.OptionRouter},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			req, err := dhcpv4.New(
+				dhcpv4.WithMessageType(dhcpv4.MessageTypeInform),
+				dhcpv4.WithClientIP(net.IP{10, 0, 0, 50}),
+				dhcpv4.WithRequestedOptions(tc.requested...),
+			)
+			require.NoError(t, err)
+
+			res, err := dhcpv4.NewReplyFromRequest(req,
+				dhcpv4.WithYourIP(net.IP{10, 0, 0, 60}),
+				dhcpv4.WithOption(dhcpv4.OptIPAddressLeaseTime(time.Hour)),
+				dhcpv4.WithOption(dhcpv4.OptRenewTimeValue(30*time.Minute)),
+				dhcpv4.WithOption(dhcpv4.OptRebindingTimeValue(52*time.Minute)),
+				dhcpv4.WithOption(dhcpv4.OptRouter(net.IP{10, 0, 0, 1})),
+			)
+			require.NoError(t, err)
+
+			if tc.mask != nil {
+				res.UpdateOption(dhcpv4.OptSubnetMask(tc.mask))
+			}
+
+			require.NoError(t, srv.acknowledgeInform(context.Background(), req, res))
+
+			assert.Equal(t, dhcpv4.MessageTypeAck, res.MessageType())
+			assert.True(t, res.YourIPAddr.IsUnspecified(), "yiaddr %s", res.YourIPAddr)
+			assert.False(t, res.Options.Has(dhcpv4.OptionIPAddressLeaseTime))
+			assert.False(t, res.Options.Has(dhcpv4.OptionRenewTimeValue))
+			assert.False(t, res.Options.Has(dhcpv4.OptionRebindingTimeValue))
+			assert.True(t, res.Options.Has(dhcpv4.OptionRouter))
+
+			if tc.expected == "" {
+				assert.False(t, res.Options.Has(dhcpv4.OptionSubnetMask))
+			} else {
+				assert.Equal(t, tc.expected, net.IP(res.SubnetMask()).String())
+			}
+		})
+	}
 }

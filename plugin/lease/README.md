@@ -12,7 +12,7 @@ draft: false
 
 ## Description
 
-The *lease* plugin allows to configure the valid life-time of an IP address lease. It only sets the IP address lease time if no other plugin set it. The *lease* option SHOULD be used in almost all NextDHCP setups.
+The *lease* plugin allows to configure the valid life-time of an IP address lease. It only sets the IP address lease time if no other plugin set it. The *lease* option SHOULD be used in almost all NextDHCP setups. A client that has an address configured by other means, and only asks for other parameters with a DHCPINFORM message, gets no lease time, as RFC 2131 requires.
 
 ## Syntax
 
