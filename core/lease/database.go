@@ -137,6 +137,46 @@ type Decliner interface {
 	Decline(ctx context.Context, ip net.IP, cli Client, until time.Time) error
 }
 
+// ClientRecord is a record that a lease database has of a client: an IP
+// address that is leased to the client or reserved for it.
+type ClientRecord struct {
+	// IP is the IP address
+	IP net.IP
+
+	// Leased is whether the address is leased to the client, also if
+	// the lease expired. If not, it is only reserved for the client:
+	// offered to it, or its static address
+	Leased bool
+
+	// Expires is when the lease or the reservation expires. It is nil
+	// for a static reservation, which doesn't expire
+	Expires *time.Time
+}
+
+// Current reports whether the record tells which address the client has at
+// the time now: its static address, or an address that is leased to it
+// until later. An address that was only offered to the client, or whose
+// lease expired, doesn't: the client may have got another address since,
+// from another DHCP server.
+func (r ClientRecord) Current(now time.Time) bool {
+	return r.Expires == nil || r.Leased && now.Before(*r.Expires)
+}
+
+// ClientFinder is implemented by lease databases that can tell which
+// records they have of a client. DHCP servers need them to answer a client
+// that asks for the address it remembers without naming a server, which
+// they only do if they have a record of the client (RFC 2131, section
+// 4.3.2).
+type ClientFinder interface {
+	// ClientRecords returns the records the database has of cli, which
+	// is identified by its hardware address: the IP address that is
+	// leased to it or reserved for it, and its static address, each if
+	// it has one. Leases and reservations that expired are returned as
+	// well, as long as the database has them. There are no records of a
+	// client without hardware address
+	ClientRecords(ctx context.Context, cli Client) ([]ClientRecord, error)
+}
+
 // Key is a key used to associate a Database with
 // a context.Context
 type Key struct{}

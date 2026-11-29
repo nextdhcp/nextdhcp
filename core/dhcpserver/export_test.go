@@ -24,3 +24,8 @@ func SetProbeAddress(f func(ctx context.Context, ifc *net.Interface, ip, addr ne
 
 	return func() { probeAddress = orig }
 }
+
+// WaitServed waits until the server served the requests it read so far.
+func (s *Server) WaitServed() {
+	s.dhcpWg.Wait()
+}

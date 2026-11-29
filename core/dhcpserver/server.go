@@ -10,6 +10,7 @@ import (
 	"runtime/debug"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/caddyserver/caddy/v2"
 	"github.com/insomniacslk/dhcp/dhcpv4"
@@ -173,8 +174,13 @@ func (s *Server) buildMiddlewareChain(handlers []plugin.Middleware) {
 		l := log.With(ctx, s.logger)
 
 		// if it's a DHCPREQUEST that we didn't handle yet we will send
-		// DHCPNAK
+		// DHCPNAK, unless it's from a rebooting client that the server
+		// must not answer
 		if Request(req) {
+			if unknownReboot(ctx) {
+				return s.ignoreReboot(ctx, req)
+			}
+
 			l.Warn().Msg("unhandled DHCPREQUEST, responding with DHCPNAK")
 			res.UpdateOption(dhcpv4.OptMessageType(dhcpv4.MessageTypeNak))
 			return nil
@@ -359,6 +365,15 @@ func (s *Server) serveDHCPv4(c net.PacketConn, payload []byte, addr net.Addr) er
 	ctx = WithPeer(ctx, addr)
 	ctx = log.AddRequestFields(ctx, msg)
 
+	// Whether the server has a record of a rebooting client is looked up
+	// before the handlers serve its request: a handler that refuses the
+	// request may remove the record, like the lease of an address that
+	// clients don't get anymore
+	silent := cfg.hasNoRecord(ctx, msg)
+	if silent {
+		ctx = context.WithValue(ctx, unknownRebootKey{}, true)
+	}
+
 	err = cfg.chain.ServeDHCP(ctx, msg, resp)
 	if err != nil && err != ErrNoResponse {
 		return err
@@ -369,6 +384,13 @@ func (s *Server) serveDHCPv4(c net.PacketConn, payload []byte, addr net.Addr) er
 	}
 
 	if Nak(resp) {
+		// a handler refused the request of a rebooting client that the
+		// server must not answer
+		if silent {
+			_ = cfg.ignoreReboot(ctx, msg)
+			return nil
+		}
+
 		clearNak(msg, resp)
 	}
 
@@ -379,6 +401,77 @@ func (s *Server) serveDHCPv4(c net.PacketConn, payload []byte, addr net.Addr) er
 	response := resp.ToBytes()
 	_, err = c.WriteTo(response, addr)
 	return err
+}
+
+// unknownRebootKey is the key of the context value that tells that the
+// request being served is from a rebooting client that the server has no
+// record of, see hasNoRecord.
+type unknownRebootKey struct{}
+
+// unknownReboot reports whether the request that is served with ctx is from
+// a rebooting client that the server has no record of, see hasNoRecord.
+func unknownReboot(ctx context.Context) bool {
+	unknown, _ := ctx.Value(unknownRebootKey{}).(bool)
+	return unknown
+}
+
+// hasNoRecord reports whether req is the DHCPREQUEST of a rebooting client,
+// for an address of the subnet, that the server has no record of. The server
+// must remain silent to such a client, and neither acknowledge nor refuse
+// its request: another DHCP server on the network may have leased it the
+// address (RFC 2131, section 4.3.2).
+//
+// The server has a record of the client if the lease database has the
+// address for it, has leased it another address until later, or has a static
+// address for it. An address that it only offered to the client, or whose
+// lease expired, doesn't tell which address the client has now, so it's no
+// reason to refuse another one: servers should not respond if their
+// information is not guaranteed to be accurate (RFC 2131, section 3.2).
+//
+// A client that asks for an address of another network is refused whether
+// the server has a record of it or not: it moved to this network.
+func (s *Server) hasNoRecord(ctx context.Context, req *dhcpv4.DHCPv4) bool {
+	if !Rebooting(req) {
+		return false
+	}
+
+	ip := req.RequestedIPAddress()
+	if !s.Network.Contains(ip) {
+		return false
+	}
+
+	// a database that can't tell which records it has of a client has none
+	finder, ok := s.Database.(lease.ClientFinder)
+	if !ok {
+		return true
+	}
+
+	records, err := finder.ClientRecords(ctx, lease.NewClient(req.ClientHWAddr))
+	if err != nil {
+		l := log.With(ctx, s.logger)
+		l.Warn().Msgf("failed to look up the records of the client that asks for IP %s: %s", ip, err.Error())
+
+		return true
+	}
+
+	now := time.Now()
+	for _, r := range records {
+		if r.IP.Equal(ip) || r.Current(now) {
+			return false
+		}
+	}
+
+	return true
+}
+
+// ignoreReboot leaves req, the DHCPREQUEST of a rebooting client that the
+// server has no record of, without response, and warns about it, as RFC
+// 2131, section 4.3.2, suggests. It returns ErrNoResponse.
+func (s *Server) ignoreReboot(ctx context.Context, req *dhcpv4.DHCPv4) error {
+	l := log.With(ctx, s.logger)
+	l.Warn().Msgf("not answering the DHCPREQUEST of rebooting client %s for IP %s: the server has no record of the client, which another DHCP server may have leased the address to", req.ClientHWAddr, req.RequestedIPAddress())
+
+	return ErrNoResponse
 }
 
 // nakOptions are the options that a DHCPNAK may have: those that RFC 2131,

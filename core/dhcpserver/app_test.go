@@ -80,6 +80,10 @@ type fakeConn struct {
 	closed    chan struct{}
 	closeErr  error // returned by ReadFrom once closed, instead of net.ErrClosed
 	closeOnce sync.Once
+
+	// served waits until the server that serves the connection served the
+	// requests it read so far. startAppWithConn sets it
+	served func()
 }
 
 func newFakeConn() *fakeConn {
@@ -201,9 +205,9 @@ func (c *fakeConn) renew(t *testing.T, client net.HardwareAddr, ip net.IP) *dhcp
 	return c.exchange(t, renew)
 }
 
-// request sends a REQUEST of client for ip, like a client that reboots, and
-// returns the server's response.
-func (c *fakeConn) request(t *testing.T, client net.HardwareAddr, ip net.IP) *dhcpv4.DHCPv4 {
+// rebootRequest returns the REQUEST of client for ip, the address it
+// remembers when it reboots: it names no server.
+func rebootRequest(t *testing.T, client net.HardwareAddr, ip net.IP) *dhcpv4.DHCPv4 {
 	t.Helper()
 
 	request, err := dhcpv4.NewDiscovery(client,
@@ -212,7 +216,58 @@ func (c *fakeConn) request(t *testing.T, client net.HardwareAddr, ip net.IP) *dh
 	)
 	require.NoError(t, err)
 
-	return c.exchange(t, request)
+	return request
+}
+
+// request sends a REQUEST of client for ip, like a client that reboots, and
+// returns the server's response.
+func (c *fakeConn) request(t *testing.T, client net.HardwareAddr, ip net.IP) *dhcpv4.DHCPv4 {
+	t.Helper()
+
+	return c.exchange(t, rebootRequest(t, client, ip))
+}
+
+// selectRequest returns the REQUEST of client for ip that selects the server
+// with the address 127.0.0.1, like the one for an address the server
+// offered.
+func selectRequest(t *testing.T, client net.HardwareAddr, ip net.IP) *dhcpv4.DHCPv4 {
+	t.Helper()
+
+	request, err := dhcpv4.NewDiscovery(client,
+		dhcpv4.WithMessageType(dhcpv4.MessageTypeRequest),
+		dhcpv4.WithOption(dhcpv4.OptServerIdentifier(net.IP{127, 0, 0, 1})),
+		dhcpv4.WithOption(dhcpv4.OptRequestedIPAddress(ip)),
+	)
+	require.NoError(t, err)
+
+	return request
+}
+
+// ignored sends req to the server, and checks that the server doesn't
+// respond to it.
+func (c *fakeConn) ignored(t *testing.T, req *dhcpv4.DHCPv4) {
+	t.Helper()
+
+	c.send(t, req, net.IPv4zero)
+
+	// The server serves each request it read on its own. It read req once
+	// it reads again, which a timeout ends, so wait until it served req
+	select {
+	case c.readErrs <- &net.OpError{Op: "read", Net: "fake", Err: os.ErrDeadlineExceeded}:
+	case <-time.After(5 * time.Second):
+		t.Fatal("server didn't read again")
+	}
+
+	require.NotNil(t, c.served, "the connection isn't served by a server of startAppWithConn")
+	c.served()
+
+	select {
+	case p := <-c.responses:
+		resp, err := dhcpv4.FromBytes(p.payload)
+		require.NoError(t, err)
+		t.Fatalf("server responded to the %s with a %s", req.MessageType(), resp.MessageType())
+	default:
+	}
 }
 
 // TestServe serves DISCOVER and REQUEST messages with an app adapted from a
@@ -326,6 +381,8 @@ func startAppWithConn(t *testing.T, dhcpfile string, conn *fakeConn) *dhcpserver
 	require.NoError(t, app.Start())
 	t.Cleanup(func() { assert.NoError(t, app.Stop()) })
 
+	conn.served = app.Servers[0].WaitServed
+
 	return app
 }
 
@@ -369,14 +426,12 @@ func TestStaticAddressReserved(t *testing.T) {
 		conn := startApp(t, fmt.Sprintf(dhcpfile, "memory", static))
 
 		// other clients can't request the static address
-		request, err := dhcpv4.NewDiscovery(otherClient,
-			dhcpv4.WithMessageType(dhcpv4.MessageTypeRequest),
-			dhcpv4.WithOption(dhcpv4.OptRequestedIPAddress(net.IP{127, 0, 0, 10})),
-		)
-		require.NoError(t, err)
-
-		nak := conn.exchange(t, request)
+		nak := conn.exchange(t, selectRequest(t, otherClient, net.IP{127, 0, 0, 10}))
 		assert.Equal(t, dhcpv4.MessageTypeNak, nak.MessageType())
+
+		// The server doesn't answer one that says that it had the address
+		// before it rebooted: the server has no record of that client
+		conn.ignored(t, rebootRequest(t, thirdClient, net.IP{127, 0, 0, 10}))
 
 		conn.leaseAddress(t, staticClient, "127.0.0.10")
 	})
@@ -906,8 +961,12 @@ func TestNoHardwareAddress(t *testing.T) {
 	ip := net.IP{127, 0, 0, 100}
 
 	for range 2 {
-		assert.Equal(t, dhcpv4.MessageTypeNak, conn.request(t, net.HardwareAddr{}, ip).MessageType())
+		nak := conn.exchange(t, selectRequest(t, net.HardwareAddr{}, ip))
+		assert.Equal(t, dhcpv4.MessageTypeNak, nak.MessageType())
 	}
+
+	// the server has no record of such a client
+	conn.ignored(t, rebootRequest(t, net.HardwareAddr{}, ip))
 
 	// the address is still free
 	conn.leaseAddress(t, net.HardwareAddr{0x00, 0xaa, 0xbb, 0xcc, 0xdd, 0x01}, ip.String())

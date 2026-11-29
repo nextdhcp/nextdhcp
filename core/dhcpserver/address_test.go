@@ -31,7 +31,8 @@ const ownAddressDhcpfile = `
 // although a range has it. A server only offers addresses that are available
 // (RFC 2131, sections 3.1 and 4.3.1), which the address it uses itself isn't,
 // and it refuses requests that it can't satisfy with a DHCPNAK (sections 3.1
-// and 4.3.2).
+// and 4.3.2), unless they are from a rebooting client that it has no record
+// of, which it must not answer (section 4.3.2).
 func TestServerAddress(t *testing.T) {
 	serverIP := net.IP{127, 0, 0, 1}
 	client := net.HardwareAddr{0x00, 0xaa, 0xbb, 0xcc, 0xdd, 0xee}
@@ -82,9 +83,10 @@ func TestServerAddress(t *testing.T) {
 				dhcpv4.WithOption(dhcpv4.OptRequestedIPAddress(serverIP)),
 			)
 		},
-		// a client that reboots, whose notion of its address is incorrect
+		// a client that reboots, which the server has no record of
 		"REQUEST after a reboot": func(t *testing.T, conn *fakeConn) {
-			refused(t, conn, dhcpv4.WithOption(dhcpv4.OptRequestedIPAddress(serverIP)))
+			conn.ignored(t, rebootRequest(t, client, serverIP))
+			conn.leaseAddress(t, client, "127.0.0.2")
 		},
 		// a client that tries to extend a lease of the address
 		"REQUEST to renew": func(t *testing.T, conn *fakeConn) {
@@ -126,6 +128,11 @@ func TestServerAddressLeasedBefore(t *testing.T) {
 		// the client extends its lease, which the server refuses
 		"renews": func(t *testing.T, conn *fakeConn) {
 			assert.Equal(t, dhcpv4.MessageTypeNak, conn.renew(t, client, serverIP).MessageType())
+		},
+		// The client reboots, and the server has a record of it, so it
+		// refuses the address, although refusing it removes the record
+		"reboots": func(t *testing.T, conn *fakeConn) {
+			assert.Equal(t, dhcpv4.MessageTypeNak, conn.request(t, client, serverIP).MessageType())
 		},
 		// the client lost its lease, for example as it was replaced
 		"discovers": func(*testing.T, *fakeConn) {},
@@ -221,7 +228,8 @@ func TestSubnetAddressesNotLeased(t *testing.T) {
 			assert.Equal(t, dhcpv4.MessageTypeOffer, offer.MessageType())
 			assert.Equal(t, tc.offered, offer.YourIPAddr.String())
 
-			assert.Equal(t, dhcpv4.MessageTypeNak, conn.request(t, client, tc.address).MessageType())
+			nak := conn.exchange(t, selectRequest(t, client, tc.address))
+			assert.Equal(t, dhcpv4.MessageTypeNak, nak.MessageType())
 
 			conn.leaseAddress(t, client, tc.offered)
 

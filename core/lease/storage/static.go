@@ -74,10 +74,8 @@ func (s *staticReservations) add(r lease.ReservedAddress) error {
 		return nil
 	}
 
-	for other, existing := range s.byIP {
-		if idOf(existing.Client) == id {
-			return fmt.Errorf("client %s already has a static reservation for IP %s", id, other)
-		}
+	if existing, ok := s.find(id); ok {
+		return fmt.Errorf("client %s already has a static reservation for IP %s", id, existing.IP)
 	}
 
 	if s.byIP == nil {
@@ -89,6 +87,27 @@ func (s *staticReservations) add(r lease.ReservedAddress) error {
 	s.byIP[addr] = lease.ReservedAddress{Client: r.Client.Clone(), IP: net.IP(addr.AsSlice())}
 
 	return nil
+}
+
+// find returns the static reservation of the client id, if it has one. The
+// lock must be held.
+func (s *staticReservations) find(id lease.ClientID) (lease.ReservedAddress, bool) {
+	for _, r := range s.byIP {
+		if idOf(r.Client) == id {
+			return r, true
+		}
+	}
+
+	return lease.ReservedAddress{}, false
+}
+
+// forClient returns the static reservation of the client id, if it has one.
+// Callers must not modify it.
+func (s *staticReservations) forClient(id lease.ClientID) (lease.ReservedAddress, bool) {
+	s.lock.RLock()
+	defer s.lock.RUnlock()
+
+	return s.find(id)
 }
 
 // list returns copies of the static reservations.

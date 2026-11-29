@@ -196,6 +196,37 @@ func (db *Database) Decline(ctx context.Context, ip net.IP, cli lease.Client, un
 	return db.address(ip).decline(ctx, cli, until)
 }
 
+// ClientRecords implements lease.ClientFinder. The lease or the reservation
+// that is stored for the client comes before its static reservation. The
+// database has no records of a client without hardware address, which it
+// identifies clients by.
+func (db *Database) ClientRecords(ctx context.Context, cli lease.Client) ([]lease.ClientRecord, error) {
+	id := idOf(cli)
+	if id == "" {
+		return nil, nil
+	}
+
+	var records []lease.ClientRecord
+
+	ip, leased, expiration, err := db.store.FindByID(ctx, id)
+	switch {
+	case err == nil:
+		records = append(records, lease.ClientRecord{
+			IP:      append(net.IP(nil), ip...),
+			Leased:  leased,
+			Expires: &expiration,
+		})
+	case !IsNotFound(err):
+		return nil, err
+	}
+
+	if r, ok := db.static.forClient(id); ok {
+		records = append(records, lease.ClientRecord{IP: append(net.IP(nil), r.IP...)})
+	}
+
+	return records, nil
+}
+
 // declinedID returns the client ID of the reservation that keeps the
 // declined IP address ip from being leased. Clients are identified by their
 // hardware address, so no client has it, and storages hold one entry per
@@ -444,6 +475,7 @@ func (a *storedAddress) deleteReservation(ctx context.Context, cli *lease.Client
 var (
 	_ lease.Database       = (*Database)(nil)
 	_ lease.StaticReserver = (*Database)(nil)
+	_ lease.ClientFinder   = (*Database)(nil)
 	_ addressHandler       = (*storedAddress)(nil)
 	_ addressHandler       = (*staticAddress)(nil)
 )

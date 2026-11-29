@@ -223,6 +223,8 @@ func (p *RangePlugin) ServeDHCP(ctx context.Context, req, res *dhcpv4.DHCPv4) er
 				ip = req.ClientIPAddr
 				state = "renewing"
 			}
+		} else if dhcpserver.Rebooting(req) {
+			state = "rebooting"
 		}
 
 		if ipIsSet(ip) {
@@ -233,6 +235,17 @@ func (p *RangePlugin) ServeDHCP(ctx context.Context, req, res *dhcpv4.DHCPv4) er
 				// fallthrough to the reset of the handler chain.
 				// If no-one is able to lease the requested IP the server will respond with
 				// DHCPNAK anyway.
+				return p.Next.ServeDHCP(ctx, req, res)
+			}
+
+			// A rebooting client asks whether the address it remembers is
+			// still its own, which only a server that has a record of it
+			// can tell (RFC 2131, section 4.3.2). So the address is only
+			// leased to the client if the database has it for the client:
+			// if not, another DHCP server may have leased it the address,
+			// and the server decides whether it answers at all
+			if state == "rebooting" && !p.onRecord(ctx, db, cli, ip) {
+				l.Info().Msgf("%s (%s): not leasing %s, which the lease database doesn't have for the client", req.ClientHWAddr, state, ip)
 				return p.Next.ServeDHCP(ctx, req, res)
 			}
 
@@ -291,6 +304,32 @@ func (p *RangePlugin) ServeDHCP(ctx context.Context, req, res *dhcpv4.DHCPv4) er
 	}
 
 	return p.Next.ServeDHCP(ctx, req, res)
+}
+
+// onRecord reports whether the lease database has ip for cli: leased to it,
+// also if the lease expired, or reserved for it. It doesn't if the database
+// can't tell, or fails to.
+func (p *RangePlugin) onRecord(ctx context.Context, db lease.Database, cli lease.Client, ip net.IP) bool {
+	finder, ok := db.(lease.ClientFinder)
+	if !ok {
+		return false
+	}
+
+	records, err := finder.ClientRecords(ctx, cli)
+	if err != nil {
+		l := log.With(ctx, p.L)
+		l.Warn().Msgf("%s: failed to look up the records of the client: %s", cli.HwAddr, err.Error())
+
+		return false
+	}
+
+	for _, r := range records {
+		if r.IP.Equal(ip) {
+			return true
+		}
+	}
+
+	return false
 }
 
 // declineTime is how long an IP address that a client declined isn't leased.
