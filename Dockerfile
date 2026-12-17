@@ -1,5 +1,5 @@
 # Build Stage
-FROM golang:1.27.4-bookworm
+FROM golang:1.27.5-bookworm
 
 ENV GOPATH=/go
 ENV GOBIN=/go/bin
