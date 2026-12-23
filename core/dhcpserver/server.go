@@ -45,7 +45,8 @@ type Server struct {
 	// address in CIDR notation, where the address is the server's own address
 	// on the subnet (for example 192.168.0.1/24), or the name of a network
 	// interface that has exactly one IPv4 address. If this host isn't on the
-	// subnet, DHCP relay agents on it must forward the messages of clients to
+	// subnet, it is the address of the subnet (for example 192.168.0.0/24),
+	// DHCP relay agents on the subnet must forward the messages of clients to
 	// the server, and Interface is required.
 	Subnet string `json:"subnet,omitempty"`
 
@@ -183,6 +184,13 @@ func (s *Server) findInterface() error {
 	// the address of the server may also be assigned to the interface later
 	if _, err := iface.ContainsOn(s.Interface, s.IP); err == nil || s.hasAddress(s.IP) {
 		return nil
+	}
+
+	// The address of a host is the server's own one. It may only be missing
+	// for now, for example while this host boots, so don't take the subnet
+	// for one that only relay agents reach, whose own clients get no response
+	if !s.IP.Equal(s.Network.IP) {
+		return fmt.Errorf("this host doesn't have the address %s. To serve clients of DHCP relay agents on a subnet that this host isn't on, configure the address of the subnet, %s", s.IP, s.Network.String())
 	}
 
 	ip, err := iface.IPv4(ifc)

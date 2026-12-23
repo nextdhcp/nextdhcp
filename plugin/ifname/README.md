@@ -20,9 +20,10 @@ should be used. This plugin/directive should **not** be use more than once.
 A server block for a range, like `10.1.0.10 - 10.1.0.20`, serves the subnet of the interface that has the range. If the
 networks of several interfaces have it, that's the one with the smallest network, unless this directive names another one.
 
-If the host of NextDHCP isn't on the subnet of the server block, this directive is required, and names the interface that
-receives the messages of the DHCP relay agents on the subnet. The relay agents must send them to the first IPv4 address of
-the interface, which NextDHCP then uses as its own address. Several server blocks can use the same interface for this.
+If the host of NextDHCP isn't on the subnet of the server block, the server block must have the address of the subnet, like
+`10.2.0.0/24`, not the one of a host, and this directive is required. It names the interface that receives the messages of
+the DHCP relay agents on the subnet. The relay agents must send them to the first IPv4 address of the interface, which
+NextDHCP then uses as its own address. Several server blocks can use the same interface for this.
 
 ## Syntax
 

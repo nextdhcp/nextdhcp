@@ -262,6 +262,19 @@ func TestRelayedSubnetWithoutInterface(t *testing.T) {
 	assert.EqualError(t, err, "failed to find interface for subnet 10.88.0.0/24: no interface has the address 10.88.0.0. To serve clients of DHCP relay agents on the subnet, configure the interface that receives the messages of the relay agents")
 }
 
+// TestMissingServerAddress checks that a server block with the address of a
+// host that this host doesn't have fails, instead of only serving clients of
+// relay agents: the address may only be missing while this host boots.
+func TestMissingServerAddress(t *testing.T) {
+	useHostAddresses(t, net.IP{127, 0, 0, 1})
+
+	_, app, err := adapt(t, "10.88.0.1/24 {\n\tinterface lo\n\tdatabase memory\n}\n")
+	require.NoError(t, err)
+
+	err = app.Servers[0].Provision(newCaddyContext(t))
+	assert.EqualError(t, err, "failed to find interface for subnet 10.88.0.0/24: this host doesn't have the address 10.88.0.1. To serve clients of DHCP relay agents on a subnet that this host isn't on, configure the address of the subnet, 10.88.0.0/24")
+}
+
 // newCaddyContext returns a context to provision modules with, which is
 // canceled when the test ends.
 func newCaddyContext(t *testing.T) caddy.Context {
