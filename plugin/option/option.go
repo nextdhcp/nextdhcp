@@ -3,6 +3,7 @@ package option
 import (
 	"context"
 	"encoding/hex"
+	"fmt"
 	"strconv"
 	"strings"
 
@@ -19,7 +20,11 @@ type Plugin struct {
 	// An option replaces an earlier option with the same code.
 	OptionsRaw []OptionConfig `json:"options,omitempty"`
 
-	Next    plugin.Handler                           `json:"-"`
+	Next plugin.Handler `json:"-"`
+
+	// Options are the options to set, by their codes. All of them are of
+	// the type dhcpv4.GenericOptionCode, as the same code of another type
+	// would be another key.
 	Options map[dhcpv4.OptionCode]dhcpv4.OptionValue `json:"-"`
 }
 
@@ -55,6 +60,22 @@ func (p *Plugin) ServeDHCP(ctx context.Context, req, res *dhcpv4.DHCPv4) error {
 	return p.Next.ServeDHCP(ctx, req, res)
 }
 
+// reservedOptions are the codes of the options that can't be configured,
+// with the reason for each: they give a message its structure, or the server
+// sets them itself, or servers must not send them (RFC 2131, table 3).
+var reservedOptions = map[uint8]string{
+	dhcpv4.OptionPad.Code():                    "it only pads messages",
+	dhcpv4.OptionEnd.Code():                    "it ends the options of a message",
+	dhcpv4.OptionOptionOverload.Code():         "the server sets it when it is needed",
+	dhcpv4.OptionDHCPMessageType.Code():        "the server sets the type of its messages",
+	dhcpv4.OptionServerIdentifier.Code():       "it is the address of the server, which clients select the server with",
+	dhcpv4.OptionRequestedIPAddress.Code():     "only clients send it",
+	dhcpv4.OptionParameterRequestList.Code():   "only clients send it",
+	dhcpv4.OptionMaximumDHCPMessageSize.Code(): "only clients send it",
+	dhcpv4.OptionClientIdentifier.Code():       "the server returns the one that the client sent",
+	dhcpv4.OptionRelayAgentInformation.Code():  "the server returns the one that the relay agent sent",
+}
+
 func (p *Plugin) parseOption(name string, values []string) error {
 	c, v, err := option.ParseKnown(name, values)
 	if err != nil {
@@ -69,7 +90,11 @@ func (p *Plugin) parseOption(name string, values []string) error {
 		}
 	}
 
-	p.Options[c] = v
+	if reason, ok := reservedOptions[c.Code()]; ok {
+		return fmt.Errorf("option %s can't be configured: %s", name, reason)
+	}
+
+	p.Options[dhcpv4.GenericOptionCode(c.Code())] = v
 
 	return nil
 }
