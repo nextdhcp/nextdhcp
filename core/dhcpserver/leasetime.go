@@ -39,8 +39,10 @@ func randomOf(resp *dhcpv4.DHCPv4) int64 {
 // server (T2). A server should return them, adjusted to the time that remains
 // of the lease (RFC 2131, section 4.4.5). They are the ones that a handler
 // set, as they are configured, if they are earlier than the end of the lease,
-// and T1 is earlier than T2. Otherwise, they are a half and seven eighths of
-// the lease time, which the RFC has as defaults, with some random fuzz around
+// and T1 is earlier than T2. If only one of them is configured, the other one
+// is moved if its default isn't on the right side of it, so that the
+// configured one is used. Otherwise, they are a half and seven eighths of the
+// lease time, which the RFC has as defaults, with some random fuzz around
 // them, so that clients that got their leases at the same time, for example
 // after a power failure, don't all renew them at the same time.
 func setRenewalTimes(resp *dhcpv4.DHCPv4) {
@@ -54,6 +56,17 @@ func setRenewalTimes(resp *dhcpv4.DHCPv4) {
 
 	t1 := seconds(resp.IPAddressRenewalTime(time.Duration(defaultT1) * time.Second))
 	t2 := seconds(resp.IPAddressRebindingTime(time.Duration(defaultT2) * time.Second))
+
+	switch hasT1, hasT2 := resp.Options.Has(dhcpv4.OptionRenewTimeValue), resp.Options.Has(dhcpv4.OptionRebindingTimeValue); {
+	case hasT1 && !hasT2 && t1 >= t2:
+		// like the default, where T2 is three quarters of the way from T1
+		// to the end of the lease
+		t2 = t1 + (lease-t1)*3/4
+	case hasT2 && !hasT1 && t1 >= t2:
+		// and T1 is four sevenths of T2
+		t1 = t2 * 4 / 7
+	}
+
 	if !valid(t1, t2) {
 		t1, t2 = defaultT1, defaultT2
 	}

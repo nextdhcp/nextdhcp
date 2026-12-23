@@ -220,6 +220,18 @@ func TestRenewalTimes(t *testing.T) {
 		}
 	})
 
+	// the other one gives way if its default doesn't fit
+	t.Run("only one configured", func(t *testing.T) {
+		for option, expected := range map[string][2]time.Duration{
+			"option 0x3a 00000ce4": {3300 * time.Second, 3525 * time.Second},
+			"option 0x3b 000002bc": {400 * time.Second, 700 * time.Second},
+		} {
+			_, ack := startApp(t, fmt.Sprintf(dhcpfile, "lease 1h\n\t"+option)).bind(t, client)
+			t1, t2 := times(ack)
+			assert.Equal(t, expected, [2]time.Duration{t1, t2}, option)
+		}
+	})
+
 	t.Run("fuzz", func(t *testing.T) {
 		conn := startApp(t, fmt.Sprintf(dhcpfile, "lease 7d"))
 
