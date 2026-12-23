@@ -2,6 +2,7 @@ package socket
 
 import (
 	"encoding/binary"
+	"errors"
 	"net"
 	"os"
 	"testing"
@@ -189,7 +190,7 @@ func TestReceiveFilter(t *testing.T) {
 	require.NoError(t, err)
 
 	raw, err := rawListenPacket(lo)
-	if os.IsPermission(err) {
+	if errors.Is(err, os.ErrPermission) {
 		t.Skip("opening an AF_PACKET socket is not permitted")
 	}
 	require.NoError(t, err)
@@ -276,7 +277,7 @@ func TestARPSocketNetwork(t *testing.T) {
 	otherMAC := net.HardwareAddr{0x02, 0, 0, 0, 0, 0xdd}
 
 	conn, err := arpListenPacket(lo, ip)
-	if os.IsPermission(err) {
+	if errors.Is(err, os.ErrPermission) {
 		t.Skip("opening an AF_PACKET socket is not permitted")
 	}
 	require.NoError(t, err)

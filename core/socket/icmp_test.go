@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"os"
 	"syscall"
 	"testing"
 	"time"
@@ -166,7 +167,7 @@ func stubICMPListener(t *testing.T, conn net.PacketConn, err error) {
 // TestProbeICMPSocket asks this host itself, through a real socket.
 func TestProbeICMPSocket(t *testing.T) {
 	conn, err := icmpListenPacket()
-	if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) {
+	if errors.Is(err, os.ErrPermission) {
 		t.Skip("opening a raw ICMP socket is not permitted")
 	}
 	require.NoError(t, err)
