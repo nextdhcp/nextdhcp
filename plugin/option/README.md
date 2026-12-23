@@ -119,7 +119,8 @@ option broadcast-address 192.168.0.255
 
 ### *netmask*
 
-Configures the netmask of the local network. Expects the mask to be in IP address format.
+Configures the netmask of the local network. Expects the mask to be in IP address format. By default, clients that ask
+for the netmask get the one of the subnet that the server block serves.
 
 ```
 option netmask 255.255.255.0

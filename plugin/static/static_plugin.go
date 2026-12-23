@@ -96,11 +96,7 @@ func (s *Plugin) ServeDHCP(ctx context.Context, req, res *dhcpv4.DHCPv4) error {
 
 	// TODO(ppacher): should we allow configuration of leaseTime or client specific options here?
 	res.YourIPAddr = static
-
-	// TODO(ppacher): we may remove this and make setting the subnet mask a default action of dhcpserver.Server
-	if req.IsOptionRequested(dhcpv4.OptionSubnetMask) {
-		res.UpdateOption(dhcpv4.OptSubnetMask(s.Config.Network.Mask))
-	}
+	dhcpserver.SetSubnetMask(req, res, s.Config.Network.Mask)
 
 	l.Info().Msgf("%s: serving static IP %s (%s)", req.ClientHWAddr, res.YourIPAddr, req.MessageType())
 	return nil

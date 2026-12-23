@@ -516,9 +516,7 @@ func (s *Server) acknowledgeInform(ctx context.Context, req, res *dhcpv4.DHCPv4)
 		res.Options.Del(code)
 	}
 
-	if req.IsOptionRequested(dhcpv4.OptionSubnetMask) && !res.Options.Has(dhcpv4.OptionSubnetMask) {
-		res.UpdateOption(dhcpv4.OptSubnetMask(s.Network.Mask))
-	}
+	SetSubnetMask(req, res, s.Network.Mask)
 
 	l.Debug().Msgf("acknowledging DHCPINFORM of %s at %s", req.ClientHWAddr, req.ClientIPAddr)
 

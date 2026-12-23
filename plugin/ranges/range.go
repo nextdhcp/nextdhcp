@@ -170,12 +170,8 @@ func (p *RangePlugin) findAndPrepareResponse(ctx context.Context, req, res *dhcp
 		l := log.With(ctx, p.L)
 		l.Debug().Msgf("found unbound address for %s: %s", req.ClientHWAddr, ip)
 		res.YourIPAddr = ip
+		dhcpserver.SetSubnetMask(req, res, p.Network.Mask)
 
-		// TODO(ppacher): should we move that to the dhcpserver.Server and make sure to always configure
-		// the subnet mask? Check the static plugin as well
-		if req.IsOptionRequested(dhcpv4.OptionSubnetMask) {
-			res.UpdateOption(dhcpv4.OptSubnetMask(p.Network.Mask))
-		}
 		return true
 	}
 	return false
@@ -269,7 +265,7 @@ func (p *RangePlugin) ServeDHCP(ctx context.Context, req, res *dhcpv4.DHCPv4) er
 				// make sure we ACK the DHCPREQUEST
 				res.YourIPAddr = ip
 
-				p.maySetSubnetMask(req, res)
+				dhcpserver.SetSubnetMask(req, res, p.Network.Mask)
 
 				res.UpdateOption(dhcpv4.OptMessageType(dhcpv4.MessageTypeAck))
 
@@ -358,16 +354,6 @@ func (p *RangePlugin) decline(ctx context.Context, db lease.Database, ip net.IP,
 	}
 
 	return nil
-}
-
-func (p *RangePlugin) maySetSubnetMask(req, res *dhcpv4.DHCPv4) {
-	if !req.IsOptionRequested(dhcpv4.OptionSubnetMask) {
-		return
-	}
-
-	if res.SubnetMask() == nil || res.SubnetMask().String() == "0.0.0.0" {
-		res.UpdateOption(dhcpv4.OptSubnetMask(p.Network.Mask))
-	}
 }
 
 func (p *RangePlugin) logAddressReservedError(ctx context.Context, err error, db lease.Database, ip net.IP, req *dhcpv4.DHCPv4) {
