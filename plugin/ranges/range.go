@@ -172,6 +172,17 @@ func (p *RangePlugin) findAndPrepareResponse(ctx context.Context, req, res *dhcp
 		res.YourIPAddr = ip
 		dhcpserver.SetSubnetMask(req, res, p.Network.Mask)
 
+		// a client that still has a lease of the address gets what remains
+		// of it when it requests the address, so that's what it's offered
+		// (RFC 2131, section 4.3.1)
+		leaseTime := res.IPAddressLeaseTime(dhcpserver.DefaultLeaseTime)
+		if r, ok := p.record(ctx, db, lease.NewClient(req.ClientHWAddr), ip); ok && r.Leased && r.Expires != nil {
+			if remaining := time.Until(*r.Expires); remaining >= time.Second {
+				leaseTime = remaining
+			}
+		}
+		res.UpdateOption(dhcpv4.OptIPAddressLeaseTime(leaseTime))
+
 		return true
 	}
 	return false
@@ -240,16 +251,16 @@ func (p *RangePlugin) ServeDHCP(ctx context.Context, req, res *dhcpv4.DHCPv4) er
 			// leased to the client if the database has it for the client:
 			// if not, another DHCP server may have leased it the address,
 			// and the server decides whether it answers at all
-			if state == "rebooting" && !p.onRecord(ctx, db, cli, ip) {
-				l.Info().Msgf("%s (%s): not leasing %s, which the lease database doesn't have for the client", req.ClientHWAddr, state, ip)
-				return p.Next.ServeDHCP(ctx, req, res)
+			if state == "rebooting" {
+				if _, ok := p.record(ctx, db, cli, ip); !ok {
+					l.Info().Msgf("%s (%s): not leasing %s, which the lease database doesn't have for the client", req.ClientHWAddr, state, ip)
+					return p.Next.ServeDHCP(ctx, req, res)
+				}
 			}
 
 			// use the leaseTime already set to the response packet
-			// else we fallback to time.Hour
-			// TODO(ppacher): we should make the default lease time configurable
-			// for the ranges plguin
-			activeLeaseTime := res.IPAddressLeaseTime(time.Hour)
+			// else we fallback to the default lease time
+			activeLeaseTime := res.IPAddressLeaseTime(dhcpserver.DefaultLeaseTime)
 			renewLeaseTime := state == "renewing"
 
 			leaseTime, err := db.Lease(ctx, ip, cli, activeLeaseTime, renewLeaseTime)
@@ -302,13 +313,13 @@ func (p *RangePlugin) ServeDHCP(ctx context.Context, req, res *dhcpv4.DHCPv4) er
 	return p.Next.ServeDHCP(ctx, req, res)
 }
 
-// onRecord reports whether the lease database has ip for cli: leased to it,
-// also if the lease expired, or reserved for it. It doesn't if the database
-// can't tell, or fails to.
-func (p *RangePlugin) onRecord(ctx context.Context, db lease.Database, cli lease.Client, ip net.IP) bool {
+// record returns the record that the lease database has of ip for cli: its
+// lease, also if it expired, or its reservation of the address. ok is false if
+// there's none, or if the database can't tell, or fails to.
+func (p *RangePlugin) record(ctx context.Context, db lease.Database, cli lease.Client, ip net.IP) (record lease.ClientRecord, ok bool) {
 	finder, ok := db.(lease.ClientFinder)
 	if !ok {
-		return false
+		return lease.ClientRecord{}, false
 	}
 
 	records, err := finder.ClientRecords(ctx, cli)
@@ -316,16 +327,16 @@ func (p *RangePlugin) onRecord(ctx context.Context, db lease.Database, cli lease
 		l := log.With(ctx, p.L)
 		l.Warn().Msgf("%s: failed to look up the records of the client: %s", cli.HwAddr, err.Error())
 
-		return false
+		return lease.ClientRecord{}, false
 	}
 
 	for _, r := range records {
 		if r.IP.Equal(ip) {
-			return true
+			return r, true
 		}
 	}
 
-	return false
+	return lease.ClientRecord{}, false
 }
 
 // declineTime is how long an IP address that a client declined isn't leased.

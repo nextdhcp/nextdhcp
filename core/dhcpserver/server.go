@@ -421,6 +421,10 @@ func (s *Server) serveDHCPv4(c net.PacketConn, payload []byte, addr net.Addr) er
 		cfg.explainNak(msg, resp)
 	} else {
 		setBootServer(resp, cfg.IP)
+
+		if resp.Options.Has(dhcpv4.OptionIPAddressLeaseTime) {
+			setRenewalTimes(resp)
+		}
 	}
 
 	if Ack(resp) {
@@ -507,14 +511,6 @@ func (s *Server) ignoreReboot(ctx context.Context, req *dhcpv4.DHCPv4) error {
 	l.Warn().Msgf("not answering the DHCPREQUEST of rebooting client %s for IP %s: the server has no record of the client, which another DHCP server may have leased the address to", req.ClientHWAddr, req.RequestedIPAddress())
 
 	return ErrNoResponse
-}
-
-// leaseTimeOptions are the lease time parameters, which a DHCPACK that
-// answers a DHCPINFORM must not have (RFC 2131, section 3.4 and table 3).
-var leaseTimeOptions = []dhcpv4.OptionCode{
-	dhcpv4.OptionIPAddressLeaseTime,
-	dhcpv4.OptionRenewTimeValue,
-	dhcpv4.OptionRebindingTimeValue,
 }
 
 // acknowledgeInform makes res the DHCPACK for req, the DHCPINFORM of a client

@@ -16,7 +16,9 @@ import (
 // implementations don't, and should not, interpret the leased
 // and expiration members. They are only required to ensure
 // IP addresses and clientIDs are not used more than once
-// (unique index)
+// (unique index). They may store expiration times with a precision
+// of a second, but must not return an earlier time than they were
+// given, as a client uses its lease until then
 type LeaseStorage interface {
 	// Create stores a unique IP address lease.
 	// Implementation MUST check that  IP and client

@@ -45,11 +45,12 @@ func (p *Plugin) Name() string {
 
 // ServeDHCP implements the plugin.Handler interface and will add all configured DHCP options
 // if they are requested, to the responses to DHCPDISCOVER, DHCPREQUEST and DHCPINFORM messages.
+// It always adds the lease time parameters, which servers return without being asked for them.
 // A client that has an address configured by other means asks for them with a DHCPINFORM.
 func (p *Plugin) ServeDHCP(ctx context.Context, req, res *dhcpv4.DHCPv4) error {
 	if dhcpserver.Discover(req) || dhcpserver.Request(req) || dhcpserver.Inform(req) {
 		for code, value := range p.Options {
-			if req.IsOptionRequested(code) {
+			if req.IsOptionRequested(code) || leaseTimeOptions[code.Code()] {
 				// TODO(ppacher): should we only set the option if no plugin above us already
 				// did it?
 				res.UpdateOption(dhcpv4.OptGeneric(code, value.ToBytes()))
@@ -58,6 +59,15 @@ func (p *Plugin) ServeDHCP(ctx context.Context, req, res *dhcpv4.DHCPv4) error {
 	}
 
 	return p.Next.ServeDHCP(ctx, req, res)
+}
+
+// leaseTimeOptions are the codes of the lease time parameters, which clients
+// get with an address whether they ask for them or not (RFC 2131, table 3 and
+// section 4.4.5). The server leaves them out of the response to a DHCPINFORM.
+var leaseTimeOptions = map[uint8]bool{
+	dhcpv4.OptionIPAddressLeaseTime.Code(): true,
+	dhcpv4.OptionRenewTimeValue.Code():     true,
+	dhcpv4.OptionRebindingTimeValue.Code(): true,
 }
 
 // reservedOptions are the codes of the options that can't be configured,

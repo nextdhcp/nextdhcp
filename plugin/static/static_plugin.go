@@ -53,6 +53,7 @@ func (s *Plugin) ServeDHCP(ctx context.Context, req, res *dhcpv4.DHCPv4) error {
 
 	l := log.With(ctx, s.L)
 	cli := lease.NewClient(req.ClientHWAddr)
+	leaseTime := res.IPAddressLeaseTime(dhcpserver.DefaultLeaseTime)
 
 	if dhcpserver.Request(req) {
 		reqIP := requestedIP(req)
@@ -77,7 +78,7 @@ func (s *Plugin) ServeDHCP(ctx context.Context, req, res *dhcpv4.DHCPv4) error {
 		// Each request renews the lease, so the database lets it expire when
 		// the client is told. If storing it fails, the client is still sent
 		// its address, with the lease time configured
-		leaseTime, err := s.lease(ctx, static, cli, res.IPAddressLeaseTime(time.Hour))
+		stored, err := s.lease(ctx, static, cli, leaseTime)
 		switch {
 		case errors.Is(err, lease.ErrAddressReserved):
 			l.Info().Msgf("%s: static IP %s is still leased to another client", req.ClientHWAddr, static)
@@ -85,7 +86,7 @@ func (s *Plugin) ServeDHCP(ctx context.Context, req, res *dhcpv4.DHCPv4) error {
 		case err != nil:
 			l.Warn().Msgf("%s: failed to store the lease of static IP %s: %s", req.ClientHWAddr, static, err.Error())
 		default:
-			res.UpdateOption(dhcpv4.OptIPAddressLeaseTime(leaseTime))
+			leaseTime = stored
 		}
 
 		res.UpdateOption(dhcpv4.OptMessageType(dhcpv4.MessageTypeAck))
@@ -96,6 +97,7 @@ func (s *Plugin) ServeDHCP(ctx context.Context, req, res *dhcpv4.DHCPv4) error {
 
 	// TODO(ppacher): should we allow configuration of leaseTime or client specific options here?
 	res.YourIPAddr = static
+	res.UpdateOption(dhcpv4.OptIPAddressLeaseTime(leaseTime))
 	dhcpserver.SetSubnetMask(req, res, s.Config.Network.Mask)
 
 	l.Info().Msgf("%s: serving static IP %s (%s)", req.ClientHWAddr, res.YourIPAddr, req.MessageType())
@@ -127,7 +129,7 @@ func (s *Plugin) refuseStaticOfOther(ctx context.Context, req, res *dhcpv4.DHCPv
 
 	l := log.With(ctx, s.L)
 
-	_, err := s.Config.Database.Lease(ctx, ip, lease.NewClient(req.ClientHWAddr), res.IPAddressLeaseTime(time.Hour), false)
+	_, err := s.Config.Database.Lease(ctx, ip, lease.NewClient(req.ClientHWAddr), res.IPAddressLeaseTime(dhcpserver.DefaultLeaseTime), false)
 	if err != nil && !errors.Is(err, lease.ErrAddressReserved) {
 		l.Warn().Msgf("%s: failed to end the lease of IP %s, the static IP of client %s: %s", req.ClientHWAddr, ip, owner, err.Error())
 	}

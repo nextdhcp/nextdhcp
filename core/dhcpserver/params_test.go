@@ -1,13 +1,18 @@
 package dhcpserver_test
 
 import (
+	"context"
 	"fmt"
+	"math"
 	"net"
 	"testing"
+	"time"
 
 	"github.com/insomniacslk/dhcp/dhcpv4"
 	"github.com/insomniacslk/dhcp/iana"
+	"github.com/nextdhcp/nextdhcp/core/lease"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // TestConfiguredNetmask checks that clients get the subnet mask that is
@@ -110,4 +115,156 @@ func TestClientAddressField(t *testing.T) {
 	ack = conn.exchange(t, informRequest(t, client, net.IP{127, 0, 0, 77}))
 	assert.Equal(t, dhcpv4.MessageTypeAck, ack.MessageType())
 	assert.Equal(t, "127.0.0.77", ack.ClientIPAddr.String())
+}
+
+// TestDefaultLeaseTime checks that clients are offered an address with the
+// lease time they get with their lease, also if none is configured: a
+// DHCPOFFER must have a lease time (RFC 2131, table 3).
+func TestDefaultLeaseTime(t *testing.T) {
+	conn := startApp(t, `
+127.0.0.1/8 {
+	database memory
+	static 00:aa:bb:cc:dd:01 127.0.0.50
+	range 127.0.0.100 127.0.0.200
+}
+`)
+
+	for name, client := range map[string]net.HardwareAddr{
+		"static": {0x00, 0xaa, 0xbb, 0xcc, 0xdd, 0x01},
+		"range":  {0x00, 0xaa, 0xbb, 0xcc, 0xdd, 0x02},
+	} {
+		offer, ack := conn.bind(t, client)
+		assert.Equal(t, time.Hour, offer.IPAddressLeaseTime(0), "offer of %s", name)
+		assert.Equal(t, time.Hour, ack.IPAddressLeaseTime(0), "ack of %s", name)
+	}
+}
+
+// TestOfferOfKeptLease checks that a client that still has a lease is offered
+// the time that remains of it, which is what it then gets: the server returns
+// the expiration time that it assigned before (RFC 2131, section 4.3.1), and
+// a DHCPACK should not conflict with the DHCPOFFER (section 3.1).
+func TestOfferOfKeptLease(t *testing.T) {
+	client := net.HardwareAddr{0x00, 0xaa, 0xbb, 0xcc, 0xdd, 0x01}
+	ip := net.IP{127, 0, 0, 100}
+
+	for name, tc := range map[string]struct {
+		remaining time.Duration
+		expected  time.Duration
+	}{
+		"current lease": {10 * time.Minute, 10 * time.Minute},
+		// the client gets a new lease
+		"expired lease":                 {-10 * time.Minute, time.Hour},
+		"lease that is about to expire": {500 * time.Millisecond, time.Hour},
+	} {
+		t.Run(name, func(t *testing.T) {
+			conn := newFakeConn()
+			app := startAppWithConn(t, servingDhcpfile, conn)
+
+			_, err := app.Servers[0].Database.Lease(context.Background(), ip, lease.NewClient(client), tc.remaining, true)
+			require.NoError(t, err)
+
+			offer, ack := conn.bind(t, client)
+			assert.Equal(t, ip.String(), offer.YourIPAddr.String())
+			assert.InDelta(t, tc.expected, offer.IPAddressLeaseTime(0), float64(5*time.Second), "offer")
+			assert.Equal(t, dhcpv4.MessageTypeAck, ack.MessageType())
+			assert.InDelta(t, tc.expected, ack.IPAddressLeaseTime(0), float64(5*time.Second), "ack")
+		})
+	}
+}
+
+// TestRenewalTimes checks that clients are told when to renew their lease
+// (T1) and when to ask other servers to extend it (T2), which a server should
+// return, adjusted to the time that remains of the lease, and with some random
+// fuzz (RFC 2131, section 4.4.5). T1 must be earlier than T2, which must be
+// earlier than the end of the lease.
+func TestRenewalTimes(t *testing.T) {
+	const dhcpfile = `
+127.0.0.1/8 {
+	database memory
+	range 127.0.0.100 127.0.0.200
+	%s
+}
+`
+	client := net.HardwareAddr{0x00, 0xaa, 0xbb, 0xcc, 0xdd, 0x01}
+
+	times := func(res *dhcpv4.DHCPv4) (t1, t2 time.Duration) {
+		return res.IPAddressRenewalTime(-1), res.IPAddressRebindingTime(-1)
+	}
+
+	// around checks T1 and T2 of a lease for the time lease
+	around := func(t *testing.T, res *dhcpv4.DHCPv4, lease time.Duration) {
+		t.Helper()
+
+		t1, t2 := times(res)
+		assert.InDelta(t, lease/2, t1, float64(lease/32+time.Second), "T1 of %s", lease)
+		assert.InDelta(t, lease*7/8, t2, float64(lease/32+time.Second), "T2 of %s", lease)
+		assert.Less(t, t1, t2)
+		assert.Less(t, t2, lease)
+	}
+
+	t.Run("default", func(t *testing.T) {
+		for _, leaseTime := range []time.Duration{10 * time.Second, 2 * time.Minute, time.Hour, 7 * 24 * time.Hour} {
+			conn := startApp(t, fmt.Sprintf(dhcpfile, "lease "+leaseTime.String()))
+
+			offer, ack := conn.bind(t, client)
+			around(t, offer, leaseTime)
+			around(t, ack, leaseTime)
+
+			// the DHCPACK doesn't conflict with the DHCPOFFER
+			offerT1, offerT2 := times(offer)
+			ackT1, ackT2 := times(ack)
+			assert.Equal(t, offerT1, ackT1)
+			assert.Equal(t, offerT2, ackT2)
+		}
+	})
+
+	t.Run("fuzz", func(t *testing.T) {
+		conn := startApp(t, fmt.Sprintf(dhcpfile, "lease 7d"))
+
+		seen := make(map[time.Duration]bool)
+		for range 5 {
+			t1, _ := times(conn.renew(t, client, net.IP{127, 0, 0, 100}))
+			seen[t1] = true
+		}
+		assert.Greater(t, len(seen), 1, "all leases are renewed after the same time")
+	})
+
+	t.Run("remaining time", func(t *testing.T) {
+		conn := newFakeConn()
+		app := startAppWithConn(t, fmt.Sprintf(dhcpfile, "lease 1h"), conn)
+
+		_, err := app.Servers[0].Database.Lease(context.Background(), net.IP{127, 0, 0, 100}, lease.NewClient(client), 10*time.Minute, true)
+		require.NoError(t, err)
+
+		_, ack := conn.bind(t, client)
+		around(t, ack, ack.IPAddressLeaseTime(0))
+	})
+
+	t.Run("configured", func(t *testing.T) {
+		// 10 and 20 minutes
+		const options = "option 0x3a 00000258\n\toption 0x3b 000004b0\n\t"
+
+		_, ack := startApp(t, fmt.Sprintf(dhcpfile, options+"lease 1h")).bind(t, client)
+		t1, t2 := times(ack)
+		assert.Equal(t, 10*time.Minute, t1)
+		assert.Equal(t, 20*time.Minute, t2)
+
+		// the lease ends before the client would ask other servers
+		_, ack = startApp(t, fmt.Sprintf(dhcpfile, options+"lease 15m")).bind(t, client)
+		around(t, ack, 15*time.Minute)
+	})
+
+	t.Run("never expires", func(t *testing.T) {
+		_, ack := startApp(t, fmt.Sprintf(dhcpfile, "lease 4294967295s")).bind(t, client)
+		assert.Equal(t, math.MaxUint32*time.Second, ack.IPAddressLeaseTime(0))
+		assert.False(t, ack.Options.Has(dhcpv4.OptionRenewTimeValue))
+		assert.False(t, ack.Options.Has(dhcpv4.OptionRebindingTimeValue))
+	})
+
+	t.Run("too short", func(t *testing.T) {
+		// there are no whole seconds for T1 < T2 < 2s
+		_, ack := startApp(t, fmt.Sprintf(dhcpfile, "lease 2s")).bind(t, client)
+		assert.False(t, ack.Options.Has(dhcpv4.OptionRenewTimeValue))
+		assert.False(t, ack.Options.Has(dhcpv4.OptionRebindingTimeValue))
+	})
 }

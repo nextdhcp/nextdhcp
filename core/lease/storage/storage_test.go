@@ -225,7 +225,8 @@ func TestLeaseAlmostExpired(t *testing.T) {
 	other := lease.Client{HwAddr: net.HardwareAddr{0x00, 0x00, 0x00, 0x00, 0x00, 0x02}}
 
 	forEachDriver(t, func(t *testing.T, store storage.LeaseStorage) {
-		require.NoError(t, store.Create(ctx, net.IP{10, 0, 0, 1}, lease.HardwareAddrID(client.HwAddr), true, time.Now().Add(500*time.Millisecond)))
+		// the next whole second, as storages may only store whole seconds
+		require.NoError(t, store.Create(ctx, net.IP{10, 0, 0, 1}, lease.HardwareAddrID(client.HwAddr), true, time.Now().Truncate(time.Second).Add(time.Second)))
 		require.NoError(t, store.Create(ctx, net.IP{10, 0, 0, 2}, lease.HardwareAddrID(other.HwAddr), true, time.Now().Add(10*time.Minute)))
 
 		db := storage.NewDatabase(store)
