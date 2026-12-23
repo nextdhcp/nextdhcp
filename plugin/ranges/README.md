@@ -27,8 +27,13 @@ addresses of the subnet, which a range may include.
 NextDHCP tells clients apart by the client identifier they send (option 61), as RFC 2131 requires, and by
 their MAC address if they don't send one. So a computer that sends another identifier than before, for
 example as its operating system was installed anew, is another client and may get another address, while
-a client that keeps its identifier keeps its address if its network interface is replaced. The
-[*static*](../static) plugin always goes by the MAC address.
+a client that keeps its identifier keeps its address if its network interface is replaced. Clients that
+share a MAC address, like a container and its host, get addresses of their own if they send different
+identifiers. The [*static*](../static) plugin always goes by the MAC address.
+
+A client that sends an identifier, but has a lease that NextDHCP only knows the MAC address of, keeps the
+address if it asks for it, as clients do when they renew their lease or reboot. That's the case for the
+leases of older versions of NextDHCP, which ignored the identifiers.
 
 A client that reboots asks to keep the address it had, without naming a server. NextDHCP only answers
 it if the lease database has a record of the client, as RFC 2131 requires: it acknowledges the address

@@ -177,8 +177,10 @@ type ClientFinder interface {
 	// address that is leased to it or reserved for it, and its static
 	// address, which its hardware address has, each if it has one. Leases
 	// and reservations that expired are returned as well, as long as the
-	// database has them. There are no records of a client without ID and
-	// hardware address
+	// database has them. An address that only its hardware address has,
+	// and not its ID, is one of them if cli asks for it, as another client
+	// may have the same hardware address, see Client.RequestedIP. There are
+	// no records of a client without ID and hardware address
 	ClientRecords(ctx context.Context, cli Client) ([]ClientRecord, error)
 }
 

@@ -160,11 +160,13 @@ func (db *Database) identify(ctx context.Context, cli *lease.Client) error {
 }
 
 // adopt gives cli, which is identified by the client identifier it sends, the
-// lease or reservation that is stored for its hardware address, unless it has
-// one of its own. Such an entry is from a computer with that hardware address
-// that didn't send an identifier, like cli before it was configured to, or
-// from a NextDHCP that identified all clients by their hardware addresses. So
-// the client keeps the address that it uses.
+// lease or reservation that is stored for its hardware address, if it asks for
+// the address, unless it has one of its own. Such an entry is from a computer
+// with that hardware address that didn't send an identifier, like cli before
+// it was configured to, or from a NextDHCP that identified all clients by
+// their hardware addresses. So the client keeps the address that it uses. If
+// it doesn't ask for the address, the entry may be the one of another client
+// that shares the hardware address, see lease.Client.RequestedIP.
 func (db *Database) adopt(ctx context.Context, cli lease.Client) error {
 	id, hwID := idOf(cli), lease.HardwareAddrID(cli.HwAddr)
 	if hwID == "" || hwID == id {
@@ -177,6 +179,8 @@ func (db *Database) adopt(ctx context.Context, cli lease.Client) error {
 		return nil
 	case err != nil:
 		return err
+	case !ip.Equal(cli.RequestedIP):
+		return nil
 	}
 
 	// the lease of a static address is stored for the hardware address
@@ -271,37 +275,42 @@ func (db *Database) Decline(ctx context.Context, ip net.IP, cli lease.Client, un
 }
 
 // ClientRecords implements lease.ClientFinder. The lease or the reservation
-// that is stored for the client comes before its static reservation. That's
-// the one that is stored for its hardware address if it has none of its own,
-// see adopt. The database has no records of a client without ID and hardware
-// address.
+// that is stored for the client comes before its static reservation. If it has
+// none of its own, that's the one that is stored for its hardware address, if
+// the client asks for its address, see adopt, or if it's the static one. The
+// database has no records of a client without ID and hardware address.
 func (db *Database) ClientRecords(ctx context.Context, cli lease.Client) ([]lease.ClientRecord, error) {
 	db.lock.Lock()
 	defer db.lock.Unlock()
 
-	hwID := lease.HardwareAddrID(cli.HwAddr)
+	id, hwID := idOf(cli), lease.HardwareAddrID(cli.HwAddr)
+	static, hasStatic := db.static.forClient(hwID)
 
 	var records []lease.ClientRecord
-	for _, id := range []lease.ClientID{idOf(cli), hwID} {
-		if id == "" || len(records) > 0 {
+	for _, stored := range []lease.ClientID{id, hwID} {
+		if stored == "" || len(records) > 0 {
 			continue
 		}
 
-		ip, leased, expiration, err := db.store.FindByID(ctx, id)
+		ip, leased, expiration, err := db.store.FindByID(ctx, stored)
 		switch {
-		case err == nil:
+		case IsNotFound(err):
+			continue
+		case err != nil:
+			return nil, err
+		}
+
+		if stored == id || ip.Equal(cli.RequestedIP) || hasStatic && ip.Equal(static.IP) {
 			records = append(records, lease.ClientRecord{
 				IP:      append(net.IP(nil), ip...),
 				Leased:  leased,
 				Expires: &expiration,
 			})
-		case !IsNotFound(err):
-			return nil, err
 		}
 	}
 
-	if r, ok := db.static.forClient(hwID); ok {
-		records = append(records, lease.ClientRecord{IP: append(net.IP(nil), r.IP...)})
+	if hasStatic {
+		records = append(records, lease.ClientRecord{IP: append(net.IP(nil), static.IP...)})
 	}
 
 	return records, nil

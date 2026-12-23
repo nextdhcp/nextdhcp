@@ -3,6 +3,7 @@ package lease
 import (
 	"fmt"
 	"net"
+	"slices"
 
 	"github.com/insomniacslk/dhcp/dhcpv4"
 	"github.com/insomniacslk/dhcp/iana"
@@ -19,6 +20,14 @@ type Client struct {
 	// ID identifies the client, see ClientID. A client without ID is
 	// identified by its hardware address
 	ID ClientID
+
+	// RequestedIP is the IP address that the client asks for itself, or nil:
+	// the one it has, had before, or was offered. It doesn't identify the
+	// client. But if the address is leased to a client that only has the
+	// same hardware address, it tells that both are the same client, which
+	// didn't send an identifier before, and not another one that shares the
+	// hardware address, like a container that has the one of its host
+	RequestedIP net.IP
 }
 
 // ClientID identifies a client: by the client identifier that it sends, see
@@ -58,6 +67,7 @@ func NewClient(mac net.HardwareAddr) Client {
 func ClientOf(req *dhcpv4.DHCPv4) Client {
 	cli := NewClient(req.ClientHWAddr)
 	cli.Hostname = req.HostName()
+	cli.RequestedIP = requestedIP(req)
 
 	if identifier := req.Options.Get(dhcpv4.OptionClientIdentifier); len(identifier) > 0 {
 		cli.ID = IdentifierID(identifier)
@@ -70,6 +80,19 @@ func ClientOf(req *dhcpv4.DHCPv4) Client {
 	return cli
 }
 
+// requestedIP returns the IP address that the client that sent req asks for, or
+// nil. A client that uses the address already has it as its own address in the
+// message, for example to renew its lease (RFC 2131, table 5).
+func requestedIP(req *dhcpv4.DHCPv4) net.IP {
+	for _, ip := range []net.IP{req.RequestedIPAddress(), req.ClientIPAddr} {
+		if ip != nil && !ip.IsUnspecified() {
+			return ip
+		}
+	}
+
+	return nil
+}
+
 // String implements fmt.Stringer
 func (cli *Client) String() string {
 	return fmt.Sprintf("%s (hostname=%s, id=%s)", cli.HwAddr, cli.Hostname, cli.ID)
@@ -78,8 +101,9 @@ func (cli *Client) String() string {
 // Clone returns a deep copy of the client
 func (cli *Client) Clone() Client {
 	return Client{
-		HwAddr:   append(net.HardwareAddr{}, cli.HwAddr...),
-		Hostname: cli.Hostname,
-		ID:       cli.ID,
+		HwAddr:      append(net.HardwareAddr{}, cli.HwAddr...),
+		Hostname:    cli.Hostname,
+		ID:          cli.ID,
+		RequestedIP: slices.Clone(cli.RequestedIP),
 	}
 }

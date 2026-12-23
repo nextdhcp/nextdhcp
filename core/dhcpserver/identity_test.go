@@ -82,29 +82,90 @@ func TestClientIdentifier(t *testing.T) {
 
 // TestClientIdentifierUpgrade checks that a client that sends a client
 // identifier keeps the lease that a NextDHCP that ignored it stored for its
-// hardware address.
+// hardware address, whichever way it asks for its address.
 func TestClientIdentifierUpgrade(t *testing.T) {
-	conn := newFakeConn()
-	app := startAppWithConn(t, servingDhcpfile, conn)
-
 	mac := net.HardwareAddr{0x00, 0xaa, 0xbb, 0xcc, 0xdd, 0x01}
 	ip := net.IP{127, 0, 0, 150}
 
-	db := app.Servers[0].Database
-	_, err := db.Lease(context.Background(), ip, lease.NewClient(mac), time.Hour, true)
+	discover, err := dhcpv4.NewDiscovery(mac, dhcpv4.WithOption(dhcpv4.OptRequestedIPAddress(ip)))
 	require.NoError(t, err)
 
-	renew := renewRequest(t, mac, ip)
-	renew.UpdateOption(dhcpv4.OptClientIdentifier([]byte{0xff, 1, 2, 3, 4, 5}))
+	for name, tc := range map[string]struct {
+		request  *dhcpv4.DHCPv4
+		dst      net.IP
+		expected dhcpv4.MessageType
+	}{
+		"renews":    {renewRequest(t, mac, ip), net.IP{127, 0, 0, 1}, dhcpv4.MessageTypeAck},
+		"rebinds":   {renewRequest(t, mac, ip), net.IPv4bcast, dhcpv4.MessageTypeAck},
+		"reboots":   {rebootRequest(t, mac, ip), net.IPv4bcast, dhcpv4.MessageTypeAck},
+		"discovers": {discover, net.IPv4bcast, dhcpv4.MessageTypeOffer},
+	} {
+		t.Run(name, func(t *testing.T) {
+			conn := newFakeConn()
+			db := startAppWithConn(t, servingDhcpfile, conn).Servers[0].Database
 
-	ack := conn.exchange(t, renew)
-	assert.Equal(t, dhcpv4.MessageTypeAck, ack.MessageType())
-	assert.Equal(t, ip.String(), ack.YourIPAddr.String())
+			_, err := db.Lease(context.Background(), ip, lease.NewClient(mac), time.Hour, true)
+			require.NoError(t, err)
 
-	leases, err := db.Leases(context.Background())
-	require.NoError(t, err)
-	require.Len(t, leases, 1)
-	assert.Equal(t, lease.ClientID("id:ff:01:02:03:04:05"), leases[0].ID)
+			tc.request.UpdateOption(dhcpv4.OptClientIdentifier([]byte{0xff, 1, 2, 3, 4, 5}))
+			resp, _ := conn.exchangeAddr(t, tc.request, frameAddr(mac, tc.request.ClientIPAddr, tc.dst))
+			assert.Equal(t, tc.expected, resp.MessageType())
+			assert.Equal(t, ip.String(), resp.YourIPAddr.String())
+
+			leases, err := db.Leases(context.Background())
+			require.NoError(t, err)
+			require.Len(t, leases, 1)
+			assert.Equal(t, lease.ClientID("id:ff:01:02:03:04:05"), leases[0].ID)
+		})
+	}
+}
+
+// TestSharedHardwareAddress checks that a client that sends a client
+// identifier, like a container, gets an address of its own if another client
+// with the same hardware address, like the container's host, is identified by
+// that, and that both keep their addresses.
+func TestSharedHardwareAddress(t *testing.T) {
+	mac := net.HardwareAddr{0x00, 0xaa, 0xbb, 0xcc, 0xdd, 0x01}
+	hostIP, containerIP := net.IP{127, 0, 0, 100}, net.IP{127, 0, 0, 101}
+	container := dhcpv4.WithOption(dhcpv4.OptClientIdentifier([]byte("\x00container")))
+
+	for name, host := range map[string]dhcpv4.Modifier{
+		"no identifier": func(*dhcpv4.DHCPv4) {},
+		"identifier made of the hardware address": dhcpv4.WithOption(dhcpv4.OptClientIdentifier(append([]byte{1}, mac...))),
+	} {
+		t.Run(name, func(t *testing.T) {
+			conn := startApp(t, servingDhcpfile)
+
+			_, ack := conn.bind(t, mac, host)
+			require.Equal(t, hostIP.String(), ack.YourIPAddr.String())
+			_, ack = conn.bind(t, mac, container)
+			assert.Equal(t, containerIP.String(), ack.YourIPAddr.String())
+
+			for _, tc := range []struct {
+				client dhcpv4.Modifier
+				ip     net.IP
+			}{{host, hostIP}, {container, containerIP}, {host, hostIP}} {
+				renew := renewRequest(t, mac, tc.ip)
+				tc.client(renew)
+
+				ack := conn.exchange(t, renew)
+				assert.Equal(t, dhcpv4.MessageTypeAck, ack.MessageType())
+				assert.Equal(t, tc.ip.String(), ack.YourIPAddr.String())
+			}
+		})
+	}
+
+	// the lease of the host doesn't tell which address the container had, so
+	// another DHCP server may have leased it the one it asks for
+	t.Run("reboot", func(t *testing.T) {
+		conn := startApp(t, servingDhcpfile)
+		_, ack := conn.bind(t, mac)
+		require.Equal(t, hostIP.String(), ack.YourIPAddr.String())
+
+		reboot := rebootRequest(t, mac, net.IP{127, 0, 0, 77})
+		container(reboot)
+		conn.ignored(t, reboot)
+	})
 }
 
 // TestStaticClientIdentifier checks that a client gets its static address,

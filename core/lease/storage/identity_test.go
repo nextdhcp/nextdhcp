@@ -72,13 +72,13 @@ func TestClientIdentity(t *testing.T) {
 // TestAdoptHardwareAddress checks that a client that sends a client
 // identifier gets the lease that is stored for its hardware address, from
 // before it sent one, or from a NextDHCP that identified all clients by their
-// hardware addresses, so that it doesn't lose its address.
+// hardware addresses, if it asks for its address, so that it doesn't lose it.
 func TestAdoptHardwareAddress(t *testing.T) {
 	ctx := context.Background()
-	client := lease.Client{HwAddr: identityMAC, ID: "id:01"}
-	other := lease.Client{HwAddr: net.HardwareAddr{0x00, 0x00, 0x00, 0x00, 0x00, 0x02}, ID: "id:02"}
 	hwID := lease.HardwareAddrID(identityMAC)
 	ip, otherIP := net.IP{10, 0, 0, 1}, net.IP{10, 0, 0, 2}
+	client := lease.Client{HwAddr: identityMAC, ID: "id:01", RequestedIP: ip}
+	other := lease.Client{HwAddr: net.HardwareAddr{0x00, 0x00, 0x00, 0x00, 0x00, 0x02}, ID: "id:02", RequestedIP: ip}
 	expires := time.Now().Add(time.Hour)
 
 	for name, tc := range map[string]struct {
@@ -156,6 +156,48 @@ func TestAdoptHardwareAddress(t *testing.T) {
 	}
 }
 
+// TestSharedHardwareAddress checks that a client that sends a client
+// identifier doesn't get the lease of another client with the same hardware
+// address, which sends none, like a container that of its host. Only a client
+// that asks for the address itself has it, see TestAdoptHardwareAddress.
+func TestSharedHardwareAddress(t *testing.T) {
+	ctx := context.Background()
+	host := lease.NewClient(identityMAC)
+	ip, otherIP := net.IP{10, 0, 0, 1}, net.IP{10, 0, 0, 2}
+
+	for name, requested := range map[string]net.IP{"no address": nil, "another address": otherIP} {
+		t.Run(name, func(t *testing.T) {
+			container := lease.Client{HwAddr: identityMAC, ID: "id:01", RequestedIP: requested}
+
+			forEachDriver(t, func(t *testing.T, store storage.LeaseStorage) {
+				db := storage.NewDatabase(store)
+				_, err := db.Lease(ctx, ip, host, time.Hour, false)
+				require.NoError(t, err)
+
+				records, err := db.ClientRecords(ctx, container)
+				require.NoError(t, err)
+				assert.Empty(t, records)
+
+				assert.ErrorIs(t, db.Reserve(ctx, ip, container), lease.ErrAddressReserved)
+				_, err = db.Lease(ctx, ip, container, time.Hour, true)
+				assert.ErrorIs(t, err, lease.ErrAddressReserved)
+				assert.ErrorIs(t, db.Release(ctx, ip, &container), storage.ErrClientMismatch)
+				assert.ErrorIs(t, db.Decline(ctx, ip, container, time.Now().Add(time.Hour)), storage.ErrClientMismatch)
+
+				// it gets an address of its own, and the host keeps its lease
+				assert.NoError(t, db.Reserve(ctx, otherIP, container))
+				_, err = db.Lease(ctx, otherIP, container, time.Hour, false)
+				assert.NoError(t, err)
+				_, err = db.Lease(ctx, ip, host, time.Hour, true)
+				assert.NoError(t, err)
+
+				assert.Equal(t, host.ID, owner(t, store, ip))
+				assert.Equal(t, container.ID, owner(t, store, otherIP))
+			})
+		})
+	}
+}
+
 // TestStaticClientIdentity checks that the client of a static address is
 // identified by its hardware address, whatever client identifier it sends, as
 // RFC 4361, section 6.3, allows: the administrator assigned the address to
@@ -209,10 +251,15 @@ func TestStaticClientIdentity(t *testing.T) {
 		_, err = db.Lease(ctx, staticIP, running, time.Hour, true)
 		require.NoError(t, err)
 
+		renews := func(cli lease.Client) lease.Client {
+			cli.RequestedIP = staticIP
+			return cli
+		}
+
 		db = storage.NewDatabase(store)
-		_, err = db.Lease(ctx, staticIP, stranger, time.Hour, true)
+		_, err = db.Lease(ctx, staticIP, renews(stranger), time.Hour, true)
 		assert.ErrorIs(t, err, lease.ErrAddressReserved)
-		_, err = db.Lease(ctx, staticIP, running, time.Hour, true)
+		_, err = db.Lease(ctx, staticIP, renews(running), time.Hour, true)
 		assert.NoError(t, err)
 	})
 }
@@ -224,7 +271,7 @@ func TestStaticClientIdentity(t *testing.T) {
 func TestStaticConflictOfIdentifiedClient(t *testing.T) {
 	ctx := context.Background()
 	ip := net.IP{10, 0, 0, 1}
-	client := lease.Client{HwAddr: identityMAC, ID: "id:01"}
+	client := lease.Client{HwAddr: identityMAC, ID: "id:01", RequestedIP: ip}
 	staticClient := lease.NewClient(net.HardwareAddr{0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff})
 
 	for _, id := range []lease.ClientID{client.ID, lease.HardwareAddrID(identityMAC)} {

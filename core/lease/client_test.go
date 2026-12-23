@@ -12,16 +12,20 @@ import (
 
 func TestClientClone(t *testing.T) {
 	cli := Client{
-		HwAddr:   net.HardwareAddr{0x00, 0x00, 0x00, 0x00, 0x00, 0xaa},
-		Hostname: "client-hostname",
-		ID:       "client",
+		HwAddr:      net.HardwareAddr{0x00, 0x00, 0x00, 0x00, 0x00, 0xaa},
+		Hostname:    "client-hostname",
+		ID:          "client",
+		RequestedIP: net.IP{10, 0, 0, 1},
 	}
 
 	c := cli.Clone()
 	assert.Equal(t, cli, c)
 
-	c.HwAddr[0] = 0xff
+	c.HwAddr[0], c.RequestedIP[0] = 0xff, 0xff
 	assert.Equal(t, byte(0x00), cli.HwAddr[0])
+	assert.Equal(t, byte(10), cli.RequestedIP[0])
+
+	assert.Equal(t, NewClient(cli.HwAddr), func() Client { c := NewClient(cli.HwAddr); return c.Clone() }())
 }
 
 func TestNewClient(t *testing.T) {
@@ -99,6 +103,40 @@ func TestClientOf(t *testing.T) {
 			assert.Equal(t, tc.expected, cli.ID)
 			assert.Equal(t, req.ClientHWAddr, cli.HwAddr)
 			assert.Equal(t, "host", cli.Hostname)
+		})
+	}
+}
+
+// TestClientOfRequestedIP checks that a client has the address that it asks
+// for itself in its message, whichever of the two fields has it (RFC 2131,
+// table 5).
+func TestClientOfRequestedIP(t *testing.T) {
+	first, second := net.IP{10, 0, 0, 1}, net.IP{10, 0, 0, 2}
+
+	for name, tc := range map[string]struct {
+		requested, ciaddr net.IP
+		expected          net.IP
+	}{
+		"none":                 {},
+		"unspecified":          {requested: net.IPv4zero, ciaddr: net.IPv4zero},
+		"requested IP address": {requested: first, expected: first},
+		"client IP address":    {ciaddr: first, expected: first},
+		"both":                 {requested: first, ciaddr: second, expected: first},
+	} {
+		t.Run(name, func(t *testing.T) {
+			msg, err := dhcpv4.New(dhcpv4.WithHwAddr(net.HardwareAddr{0, 1, 2, 3, 4, 5}))
+			require.NoError(t, err)
+			if tc.requested != nil {
+				msg.UpdateOption(dhcpv4.OptRequestedIPAddress(tc.requested))
+			}
+			if tc.ciaddr != nil {
+				msg.ClientIPAddr = tc.ciaddr
+			}
+
+			req, err := dhcpv4.FromBytes(msg.ToBytes())
+			require.NoError(t, err)
+
+			assert.Equal(t, tc.expected.String(), ClientOf(req).RequestedIP.String())
 		})
 	}
 }
