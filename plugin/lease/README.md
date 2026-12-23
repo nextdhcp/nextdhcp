@@ -22,7 +22,7 @@ Clients are also told to renew their lease after about half of the lease time (T
 lease DURATION
 ```
 
-* **DURATION** is the duration for which a lease is valid, like `1h` or `1d`. It supports the units of Go's [time.ParseDuration](https://pkg.go.dev/time#ParseDuration), like `h`, `m` and `s` for hours, minutes and seconds, and `d` for days. Units can be combined, like `1h30m`.
+* **DURATION** is the duration for which a lease is valid, like `1h` or `1d`. It supports the units of Go's [time.ParseDuration](https://pkg.go.dev/time#ParseDuration), like `h`, `m` and `s` for hours, minutes and seconds, and `d` for days. Units can be combined, like `1h30m`. It must be at least `1s`.
 
 ## Examples
 
