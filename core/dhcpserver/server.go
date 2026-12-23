@@ -342,7 +342,7 @@ func (s *Server) serveDHCPv4(c net.PacketConn, payload []byte, addr net.Addr) er
 		return nil
 	}
 
-	msg, err := dhcpv4.FromBytes(payload)
+	msg, err := decode(payload)
 	if err != nil {
 		return err
 	}
@@ -449,7 +449,12 @@ func (s *Server) serveDHCPv4(c net.PacketConn, payload []byte, addr net.Addr) er
 
 	cfg.logger.Debug().Msgf("<- %s to %s (%s)", resp.MessageType(), addr, msg.HostName())
 
-	response := resp.ToBytes()
+	response, omitted := encode(msg, resp, cfg.iface.MTU)
+	if len(omitted) > 0 {
+		l := log.With(ctx, cfg.logger)
+		l.Warn().Msgf("the options %v don't fit into the %s for %s, which accepts messages of %d octets", omitted, resp.MessageType(), msg.ClientHWAddr, maxMessageSize(msg, cfg.iface.MTU))
+	}
+
 	_, err = c.WriteTo(response, addr)
 	return err
 }

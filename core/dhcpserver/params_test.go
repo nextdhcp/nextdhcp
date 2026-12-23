@@ -5,12 +5,14 @@ import (
 	"fmt"
 	"math"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/insomniacslk/dhcp/dhcpv4"
 	"github.com/insomniacslk/dhcp/iana"
 	"github.com/nextdhcp/nextdhcp/core/lease"
+	"github.com/nextdhcp/nextdhcp/core/log/logtest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -267,4 +269,66 @@ func TestRenewalTimes(t *testing.T) {
 		assert.False(t, ack.Options.Has(dhcpv4.OptionRenewTimeValue))
 		assert.False(t, ack.Options.Has(dhcpv4.OptionRebindingTimeValue))
 	})
+}
+
+// TestMessageSize checks that a client gets the options that fit into the
+// size of the messages that it accepts, the ones it asks for first, and that
+// options that don't fit are logged.
+func TestMessageSize(t *testing.T) {
+	logged := logtest.Capture(t)
+
+	client := net.HardwareAddr{0x00, 0xaa, 0xbb, 0xcc, 0xdd, 0x01}
+	value := strings.Repeat("ab", 200)
+	conn := startApp(t, fmt.Sprintf(`
+127.0.0.1/8 {
+	database memory
+	range 127.0.0.100 127.0.0.200
+	option 0xe0 %s
+	option 0xe1 %s
+	option router 127.0.0.1
+}
+`, value, value))
+
+	requested := func(codes ...uint8) dhcpv4.Modifier {
+		return dhcpv4.WithGeneric(dhcpv4.OptionParameterRequestList, codes)
+	}
+
+	logged.Messages(t)
+	discover, err := dhcpv4.NewDiscovery(client, requested(0xe1, 0xe0, 3))
+	require.NoError(t, err)
+	offer := conn.exchange(t, discover)
+	assert.True(t, offer.Options.Has(dhcpv4.GenericOptionCode(0xe1)))
+	assert.False(t, offer.Options.Has(dhcpv4.GenericOptionCode(0xe0)))
+	assert.Len(t, offer.Router(), 1)
+
+	warnings := find(logged.Messages(t), "the options [224] don't fit into the OFFER for 00:aa:bb:cc:dd:01, which accepts messages of 576 octets")
+	assert.Len(t, warnings, 1)
+
+	discover, err = dhcpv4.NewDiscovery(client, requested(0xe1, 0xe0, 3), dhcpv4.WithOption(dhcpv4.OptMaxMessageSize(1500)))
+	require.NoError(t, err)
+	offer = conn.exchange(t, discover)
+	assert.True(t, offer.Options.Has(dhcpv4.GenericOptionCode(0xe1)))
+	assert.True(t, offer.Options.Has(dhcpv4.GenericOptionCode(0xe0)))
+	assert.Len(t, offer.Router(), 1)
+	assert.Empty(t, find(logged.Messages(t), "the options"))
+}
+
+// TestOverloadedRequest checks that the server serves a client that has its
+// options in the 'file' and 'sname' fields.
+func TestOverloadedRequest(t *testing.T) {
+	conn := startApp(t, servingDhcpfile)
+
+	discover, err := dhcpv4.New(
+		dhcpv4.WithHwAddr(net.HardwareAddr{0x00, 0xaa, 0xbb, 0xcc, 0xdd, 0x01}),
+		dhcpv4.WithOption(dhcpv4.OptGeneric(dhcpv4.OptionOptionOverload, []byte{3})),
+	)
+	require.NoError(t, err)
+
+	// the message type, and the requested IP address
+	discover.BootFileName = "\x35\x01\x01\xff"
+	discover.ServerHostName = "\x32\x04\x7f\x00\x00\x99\xff"
+
+	offer := conn.exchange(t, discover)
+	assert.Equal(t, dhcpv4.MessageTypeOffer, offer.MessageType())
+	assert.Equal(t, "127.0.0.153", offer.YourIPAddr.String())
 }

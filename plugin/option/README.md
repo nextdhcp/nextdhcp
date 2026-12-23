@@ -40,6 +40,9 @@ option {
 
 The *option* plugin allows multiple DHCP options to be configured at once by using a `{}` block add adding multiple NAME/VALUE pairs (one per line).
 
+A client gets the options in the order it asks for them. If they don't fit into the size of the messages that it accepts,
+which is 576 bytes unless it says otherwise, the last ones are left out, and NextDHCP logs a warning.
+
 ### Custom Options
 
 Since the list of option names supported by this plugin is limited it is also possible to configure any DHCP option by specifying it the one-byte option code as the name (prefixed with `0x`) and specify the payload as an hex encoded string. For example, the following is equal to `option router 10.1.0.1`:
