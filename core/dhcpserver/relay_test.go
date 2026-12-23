@@ -220,6 +220,11 @@ func TestRelayedSubnetsOnly(t *testing.T) {
 	range 10.88.0.100 10.88.0.200
 }
 
+10.88.0.0/16 {
+	interface lo
+	range 10.88.5.100 10.88.5.200
+}
+
 10.99.0.0/24 {
 	interface lo
 	range 10.99.0.100 10.99.0.200
@@ -243,7 +248,7 @@ func TestRelayedSubnetsOnly(t *testing.T) {
 
 	files, err := filepath.Glob("*.db")
 	require.NoError(t, err)
-	assert.ElementsMatch(t, []string{"10.88.0.0.db", "10.99.0.0.db"}, files)
+	assert.ElementsMatch(t, []string{"10.88.0.0-16.db", "10.88.0.0-24.db", "10.99.0.0-24.db"}, files)
 }
 
 // TestRelayedSubnetWithoutInterface checks that the error for a subnet that

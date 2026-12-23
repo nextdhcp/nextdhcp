@@ -1,6 +1,7 @@
 package dhcpserver
 
 import (
+	"fmt"
 	"net"
 
 	"github.com/nextdhcp/nextdhcp/core/lease/storage"
@@ -19,15 +20,17 @@ type DatabaseConfig struct {
 
 func (s *Server) openDatabase() error {
 	// each subnet has a file of its own. If this host isn't on the subnet, the
-	// address of the server is the one of another subnet
-	name := s.IP
+	// address of the server is the one of another subnet, and a smaller subnet
+	// that is served too may have the same network address
+	name := s.IP.String()
 	if s.relayed {
-		name = s.Network.IP
+		ones, _ := s.Network.Mask.Size()
+		name = fmt.Sprintf("%s-%d", s.Network.IP, ones)
 	}
 
 	driver := "bolt"
 	options := map[string][]string{
-		"file": {name.String() + ".db"},
+		"file": {name + ".db"},
 	}
 
 	if s.DatabaseConfig != nil {

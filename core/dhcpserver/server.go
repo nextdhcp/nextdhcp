@@ -58,7 +58,8 @@ type Server struct {
 
 	// DatabaseConfig configures the lease database. It defaults to a bolt
 	// database in the file "<server address>.db" in the working directory, or
-	// in "<network address>.db" if this host isn't on the subnet.
+	// in "<network address>-<prefix length>.db", like "10.2.0.0-24.db", if
+	// this host isn't on the subnet.
 	DatabaseConfig *DatabaseConfig `json:"database,omitempty"`
 
 	// HandlersRaw is the handler chain, in the order requests are passed
