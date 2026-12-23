@@ -290,3 +290,35 @@ func TestRebindingClient(t *testing.T) {
 		})
 	}
 }
+
+// TestRebindingStaticAddress checks that the server refuses a client that
+// rebinds the static address of another client, also after that client
+// released it: the address stays reserved for it.
+func TestRebindingStaticAddress(t *testing.T) {
+	var (
+		client       = net.HardwareAddr{0x00, 0xaa, 0xbb, 0xcc, 0xdd, 0x01}
+		staticClient = lease.NewClient(net.HardwareAddr{0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff})
+		staticIP     = net.IP{127, 0, 0, 50}
+	)
+
+	for name, released := range map[string]bool{"leased": false, "released": true} {
+		t.Run(name, func(t *testing.T) {
+			conn := newFakeConn()
+			db := startAppWithConn(t, `
+127.0.0.1/8 {
+	database memory
+	static aa:bb:cc:dd:ee:ff 127.0.0.50
+	range 127.0.0.100 127.0.0.200
+}
+`, conn).Servers[0].Database
+
+			conn.leaseAddress(t, staticClient.HwAddr, staticIP.String())
+			if released {
+				require.NoError(t, db.Release(context.Background(), staticIP, &staticClient))
+			}
+
+			nak, _ := conn.exchangeAddr(t, renewRequest(t, client, staticIP), frameAddr(client, staticIP, net.IPv4bcast))
+			assert.Equal(t, dhcpv4.MessageTypeNak, nak.MessageType())
+		})
+	}
+}

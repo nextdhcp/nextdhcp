@@ -570,9 +570,11 @@ func (s *Server) isLeased(ctx context.Context, ip net.IP) bool {
 		return false
 	}
 
-	r := reserved.FindIP(ip)
+	// a static address may also have a reservation that expired, of its
+	// client that released it
+	now := time.Now()
 
-	return r != nil && !r.Expired(time.Now())
+	return slices.ContainsFunc(reserved, func(r lease.ReservedAddress) bool { return r.IP.Equal(ip) && !r.Expired(now) })
 }
 
 // ignoreUnknown leaves req, the DHCPREQUEST of a client that the server has no
