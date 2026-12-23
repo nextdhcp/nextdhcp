@@ -15,6 +15,7 @@ import (
 	"github.com/insomniacslk/dhcp/dhcpv4"
 	"github.com/nextdhcp/nextdhcp/core/dhcpserver"
 	"github.com/nextdhcp/nextdhcp/core/lease"
+	"github.com/nextdhcp/nextdhcp/core/socket"
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -133,22 +134,41 @@ func (c *fakeConn) SetWriteDeadline(t time.Time) error { return nil }
 func (c *fakeConn) exchange(t *testing.T, req *dhcpv4.DHCPv4) *dhcpv4.DHCPv4 {
 	t.Helper()
 
-	client := &net.UDPAddr{IP: net.IPv4zero, Port: dhcpv4.ClientPort}
+	resp, _ := c.exchangeAddr(t, req, &net.UDPAddr{IP: net.IPv4zero, Port: dhcpv4.ClientPort})
 
-	select {
-	case c.requests <- packet{payload: req.ToBytes(), addr: client}:
-	case <-time.After(5 * time.Second):
-		t.Fatal("server didn't read the request")
-	}
+	return resp
+}
+
+// exchangeAddr is like exchange, but the server receives req with the
+// address addr, and it also returns the address the response is sent to.
+func (c *fakeConn) exchangeAddr(t *testing.T, req *dhcpv4.DHCPv4, addr net.Addr) (*dhcpv4.DHCPv4, net.Addr) {
+	t.Helper()
+
+	c.sendAddr(t, req, addr)
 
 	select {
 	case p := <-c.responses:
 		resp, err := dhcpv4.FromBytes(p.payload)
 		require.NoError(t, err)
-		return resp
+		return resp, p.addr
 	case <-time.After(5 * time.Second):
 		t.Fatal("server didn't respond")
-		return nil
+		return nil, nil
+	}
+}
+
+// frameAddr returns the address that a connection of a server reports for a
+// message of client, which it sent from src to dst.
+func frameAddr(client net.HardwareAddr, src, dst net.IP) *socket.Addr {
+	// the hardware address of this host, or of all hosts
+	mac := net.HardwareAddr{0x02, 0x00, 0x00, 0x00, 0x00, 0x01}
+	if dst.Equal(net.IPv4bcast) {
+		mac = net.HardwareAddr{0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
+	}
+
+	return &socket.Addr{
+		RawAddr: socket.RawAddr{MAC: client, IP: src.To4(), Port: dhcpv4.ClientPort},
+		Local:   socket.RawAddr{MAC: mac, IP: dst.To4(), Port: dhcpv4.ServerPort},
 	}
 }
 
@@ -248,7 +268,15 @@ func selectRequest(t *testing.T, client net.HardwareAddr, ip net.IP) *dhcpv4.DHC
 func (c *fakeConn) ignored(t *testing.T, req *dhcpv4.DHCPv4) {
 	t.Helper()
 
-	c.send(t, req, net.IPv4zero)
+	c.ignoredAddr(t, req, &net.UDPAddr{IP: net.IPv4zero, Port: dhcpv4.ClientPort})
+}
+
+// ignoredAddr is like ignored, but the server receives req with the address
+// addr.
+func (c *fakeConn) ignoredAddr(t *testing.T, req *dhcpv4.DHCPv4, addr net.Addr) {
+	t.Helper()
+
+	c.sendAddr(t, req, addr)
 
 	// The server serves each request it read on its own. It read req once
 	// it reads again, which a timeout ends, so wait until it served req
@@ -384,6 +412,30 @@ func startAppWithConn(t *testing.T, dhcpfile string, conn *fakeConn) *dhcpserver
 	conn.served = app.Servers[0].WaitServed
 
 	return app
+}
+
+// startServers provisions and starts an app adapted from dhcpfile, and returns
+// the connections that its servers serve, by the addresses of the servers.
+// The app is stopped and cleaned up when the test ends.
+func startServers(t *testing.T, dhcpfile string) map[string]*fakeConn {
+	t.Helper()
+
+	conns := make(map[string]*fakeConn)
+	app := provisionApp(t, dhcpfile, func(_ zerolog.Logger, ip net.IP, _ *net.Interface) (net.PacketConn, error) {
+		conns[ip.String()] = newFakeConn()
+		return conns[ip.String()], nil
+	})
+
+	require.NoError(t, app.Start())
+	t.Cleanup(func() { assert.NoError(t, app.Stop()) })
+
+	for _, srv := range app.Servers {
+		if conn, ok := conns[srv.IP.String()]; ok && conn.served == nil {
+			conn.served = srv.WaitServed
+		}
+	}
+
+	return conns
 }
 
 // TestStaticAddressReserved checks that an address the static plugin assigns
@@ -785,8 +837,15 @@ func TestLeaseTimeOfKeptLease(t *testing.T) {
 func (c *fakeConn) send(t *testing.T, msg *dhcpv4.DHCPv4, from net.IP) {
 	t.Helper()
 
+	c.sendAddr(t, msg, &net.UDPAddr{IP: from, Port: dhcpv4.ClientPort})
+}
+
+// sendAddr is like send, but the server receives msg with the address addr.
+func (c *fakeConn) sendAddr(t *testing.T, msg *dhcpv4.DHCPv4, addr net.Addr) {
+	t.Helper()
+
 	select {
-	case c.requests <- packet{payload: msg.ToBytes(), addr: &net.UDPAddr{IP: from, Port: dhcpv4.ClientPort}}:
+	case c.requests <- packet{payload: msg.ToBytes(), addr: addr}:
 	case <-time.After(5 * time.Second):
 		t.Fatal("server didn't read the request")
 	}

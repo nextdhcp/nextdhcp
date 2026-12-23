@@ -35,6 +35,7 @@ func (a *App) Provision(ctx caddy.Context) error {
 
 	for _, s := range a.Servers {
 		s.failed = a.failed
+		s.peers = a.Servers
 
 		if err := s.Provision(ctx); err != nil {
 			return err

@@ -76,6 +76,7 @@ type Server struct {
 	// that the address is in use if ProbeAddress is nil or fails.
 	ProbeAddress func(ctx context.Context, ip net.IP) (bool, error) `json:"-"`
 
+	peers  []*Server            // all servers of the app, including this one
 	iface  net.Interface        // the interface the subnet is served on
 	store  storage.LeaseStorage // the storage of the lease database
 	chain  plugin.Handler       // the first handler of the chain
@@ -154,8 +155,11 @@ func (s *Server) Cleanup() error {
 	return err
 }
 
+// findInterface sets the interface to serve the subnet on, unless one is
+// configured, to the one that has the server's address, and reports whether
+// there is one.
 func findInterface(s *Server) bool {
-	if s.iface.Name != "" && len(s.iface.HardwareAddr) > 0 {
+	if s.iface.Name != "" {
 		return true
 	}
 
@@ -325,9 +329,21 @@ func (s *Server) findSubnetConfig(gwIP net.IP) *Server {
 }
 
 func (s *Server) serveDHCPv4(c net.PacketConn, payload []byte, addr net.Addr) error {
+	if !s.accepts(addr) {
+		s.logger.Debug().Msgf("ignoring a message from %s that is not for this server", addr)
+		return nil
+	}
+
 	msg, err := dhcpv4.FromBytes(payload)
 	if err != nil {
 		return err
+	}
+
+	// messages from clients are BOOTREQUESTs, and those from other servers
+	// to relay agents are BOOTREPLYs (RFC 2131, section 3)
+	if msg.OpCode != dhcpv4.OpcodeBootRequest {
+		s.logger.Debug().Msgf("ignoring a %s from %s", msg.OpCode, addr)
+		return nil
 	}
 
 	cfg := s.findSubnetConfig(msg.GatewayIPAddr)
@@ -343,12 +359,17 @@ func (s *Server) serveDHCPv4(c net.PacketConn, payload []byte, addr net.Addr) er
 	resp.ServerIPAddr = cfg.IP
 
 	// If the request message has the server identifier option set we must check
-	// if it matches our server IP and drop the request entirely if not
-	reqID := msg.ServerIdentifier()
-	if reqID != nil && !reqID.IsUnspecified() && reqID.String() != cfg.IP.String() {
-		s.logger.Debug().Msgf("ignoring packet with incorrect server ID %q from %s", reqID, msg.ClientHWAddr)
+	// if it identifies our server and drop the request entirely if not
+	if id := msg.ServerIdentifier(); ipSet(id) {
+		if !cfg.identifiedBy(id) {
+			s.logger.Debug().Msgf("ignoring packet with incorrect server ID %q from %s", id, msg.ClientHWAddr)
+			return nil
+		}
+	} else if cfg.leftToPeer(msg) {
+		s.logger.Debug().Msgf("leaving %s of %s to the server of its subnet", msg.MessageType(), msg.ClientHWAddr)
 		return nil
 	}
+
 	// make sure to add the server identifier option to all DHCP messages
 	// as per RFC2131
 	resp.UpdateOption(dhcpv4.OptServerIdentifier(cfg.IP))

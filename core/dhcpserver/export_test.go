@@ -25,7 +25,22 @@ func SetProbeAddress(f func(ctx context.Context, ifc *net.Interface, ip, addr ne
 	return func() { probeAddress = orig }
 }
 
+// SetHostAddresses replaces the function that returns the IP addresses of
+// this host, and returns a function that restores it.
+func SetHostAddresses(f func() ([]net.IP, error)) (restore func()) {
+	orig := hostAddresses
+	hostAddresses = f
+
+	return func() { hostAddresses = orig }
+}
+
 // WaitServed waits until the server served the requests it read so far.
 func (s *Server) WaitServed() {
 	s.dhcpWg.Wait()
+}
+
+// InterfaceName returns the name of the interface the server serves its
+// subnet on.
+func (s *Server) InterfaceName() string {
+	return s.iface.Name
 }
