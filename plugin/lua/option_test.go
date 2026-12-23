@@ -30,6 +30,9 @@ func Test_WellKnownTypes_Factory_FromLua(t *testing.T) {
 		assert.Error(t, testStr(""))
 		assert.Error(t, testStr("10.1000.1.1"))
 
+		// DHCPv4 options have no encoding for other addresses
+		assert.Error(t, testStr("fd00::1"))
+
 		_, err = TypeIP.FromLuaValue(vm, lua.LTrue)
 		assert.Error(t, err)
 
@@ -53,6 +56,10 @@ func Test_WellKnownTypes_Factory_FromLua(t *testing.T) {
 		ips, ok := opt.(dhcpv4.IPs)
 		assert.True(t, ok)
 		assert.Len(t, []net.IP(ips), 2)
+
+		tbl.Append(lua.LString("fd00::1"))
+		_, err = TypeIPList.FromLuaValue(vm, tbl)
+		assert.Error(t, err)
 
 		_, err = TypeIPList.FromLuaValue(vm, lua.LTrue)
 		assert.Error(t, err)

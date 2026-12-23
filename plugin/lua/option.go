@@ -2,10 +2,10 @@ package lua
 
 import (
 	"errors"
-	"net"
 	"reflect"
 
 	"github.com/insomniacslk/dhcp/dhcpv4"
+	"github.com/nextdhcp/nextdhcp/core/option"
 	"github.com/yuin/gluamapper"
 	lua "github.com/yuin/gopher-lua"
 )
@@ -88,32 +88,8 @@ func (k KnownType) FromLuaValue(L *lua.LState, value lua.LValue) (dhcpv4.OptionV
 	return nil, errors.New("unsupported known type")
 }
 
-func ipOption(s string) (dhcpv4.OptionValue, error) {
-	i := net.ParseIP(s)
-	if i == nil {
-		return nil, errors.New("invalid IP address")
-	}
-
-	return dhcpv4.IP(i), nil
-}
-
 func ipToLua(_ *lua.LState, x dhcpv4.OptionValue) (lua.LValue, error) {
 	return lua.LString(x.(dhcpv4.IP).String()), nil
-}
-
-func ipListOption(s []string) (dhcpv4.OptionValue, error) {
-	var ips []net.IP
-
-	for _, i := range s {
-		ip := net.ParseIP(i)
-		if ip == nil {
-			return nil, errors.New("invalid IP address")
-		}
-
-		ips = append(ips, ip)
-	}
-
-	return dhcpv4.IPs(ips), nil
 }
 
 func ipListToLua(l *lua.LState, x dhcpv4.OptionValue) (lua.LValue, error) {
@@ -150,10 +126,10 @@ func stringsToLua(l *lua.LState, x dhcpv4.OptionValue) (lua.LValue, error) {
 
 var (
 	// TypeIP represents an IP type
-	TypeIP = &KnownType{StringFactory(ipOption), ipToLua}
+	TypeIP = &KnownType{StringFactory(option.IPOption), ipToLua}
 
 	// TypeIPList represents a list of IP addresses
-	TypeIPList = &KnownType{StringListFactory(ipListOption), ipListToLua}
+	TypeIPList = &KnownType{StringListFactory(option.IPListOption), ipListToLua}
 
 	// TypeString represents a String type
 	TypeString = &KnownType{StringFactory(stringOption), stringToLua}
