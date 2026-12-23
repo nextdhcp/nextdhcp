@@ -19,7 +19,7 @@ default:
 | KEY         | EXAMPLE              | DESCRIPTION                         |
 |-------------|----------------------|-------------------------------------|
 | msgtype     | "DISCOVER", "REQUEST"| The message type                    |
-| yourip      | "10.0.0.1"           | The IP address of the yiaddr field  |
+| yourip      | "10.0.0.1"           | The IP address the client gets, or "0.0.0.0" if it gets none |
 | clientip    | "192.168.0.100"      | The current IP address of the client|
 | hwaddr      | "de:ad:be:ef:01:02"  | The MAC address of the client       |
 | requestedip | "192.168.0.101"      | The IP requested by the client      |
@@ -31,6 +31,7 @@ default:
 
 The replacer also allows access to well-known DHCPv4 options by prefixing the option name with `">"`.
 For a list of available options see the documentation of the [option package](../option/README.md).
+An option that the message of the client doesn't have is replaced with nothing, and is equal to `''` in a condition.
 
 ## Example
 

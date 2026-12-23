@@ -94,6 +94,27 @@ func NewReplacer(ctx context.Context, msg *dhcpv4.DHCPv4) Replacer {
 	return r
 }
 
+// WithResponse returns a copy of ctx with a replacer for the request req,
+// which NewReplacer returns for it, that has the address that the response
+// res gives the client as yourip: the one of a request is always zero. It
+// takes the address from res right away, so res may change afterwards. It
+// returns ctx if ctx already has a replacer.
+func WithResponse(ctx context.Context, req, res *dhcpv4.DHCPv4) context.Context {
+	if GetReplacer(ctx) != nil {
+		return ctx
+	}
+
+	ip := res.YourIPAddr
+	if ip == nil || res.MessageType() == dhcpv4.MessageTypeNak {
+		ip = net.IPv4zero
+	}
+
+	r := NewReplacer(ctx, req)
+	r.Set("yourip", StringValue(ip.String()))
+
+	return WithReplacer(ctx, r)
+}
+
 func (r *replacer) Set(key string, val Value) {
 	r.customReplacements[key] = val
 }
@@ -122,6 +143,11 @@ func (r *replacer) Get(key string) string {
 		code, ok := option.Code(optName)
 		if !ok {
 			return "<unknown>"
+		}
+
+		// an option that isn't there has no value to decode
+		if !r.msg.Options.Has(code) {
+			return ""
 		}
 
 		return option.ToString(code, r.msg.GetOneOption(code), nil)

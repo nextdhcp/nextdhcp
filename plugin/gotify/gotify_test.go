@@ -232,3 +232,45 @@ func TestGotifyNoResponse(t *testing.T) {
 
 	assert.Equal(t, []string{"released"}, messages)
 }
+
+// TestGotifyYourIP checks that a notification can have the address that the
+// client gets, which only the response has, and that a condition can use it.
+func TestGotifyYourIP(t *testing.T) {
+	orig := notify
+	t.Cleanup(func() { notify = orig })
+
+	messages := make(chan string, 2)
+	notify = func(srv *url.URL, token string, msg *message.CreateMessageParams) error {
+		messages <- msg.Body.Title + ": " + msg.Body.Message
+		return nil
+	}
+
+	g, err := makeGotifyPlugin(t, `
+	gotify yourip == '10.0.0.5' {
+		server http://gotify.com some-token
+		title "{msgtype}"
+		message "{hwaddr} gets {yourip}"
+	}
+
+	gotify yourip == '0.0.0.0' {
+		message "no address"
+	}`)
+	require.NoError(t, err)
+	g.Wrap(test.HandlerFunc(func(_ context.Context, _, res *dhcpv4.DHCPv4) error {
+		res.YourIPAddr = net.IP{10, 0, 0, 5}
+		return nil
+	}))
+
+	req, err := dhcpv4.NewDiscovery(net.HardwareAddr{0, 1, 2, 3, 4, 5})
+	require.NoError(t, err)
+	res, err := dhcpv4.NewReplyFromRequest(req, dhcpv4.WithMessageType(dhcpv4.MessageTypeOffer))
+	require.NoError(t, err)
+	require.NoError(t, g.ServeDHCP(context.Background(), req, res))
+
+	// the server changes the response while the notifications are prepared
+	res.YourIPAddr = net.IPv4zero
+	g.wg.Wait()
+
+	require.Len(t, messages, 1)
+	assert.Equal(t, "DISCOVER: 00:01:02:03:04:05 gets 10.0.0.5", <-messages)
+}
