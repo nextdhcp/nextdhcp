@@ -192,6 +192,35 @@ func TestReserveExpiredOfOtherClient(t *testing.T) {
 	})
 }
 
+// TestReserveExpiredOfClient checks that a client reserves an IP address again
+// whose lease or reservation it had expired, so that no other client gets the
+// address before the client requests it.
+func TestReserveExpiredOfClient(t *testing.T) {
+	ctx := context.Background()
+	ip := net.IP{10, 0, 0, 1}
+	client := lease.Client{HwAddr: net.HardwareAddr{0x00, 0x00, 0x00, 0x00, 0x00, 0x01}}
+	other := lease.Client{HwAddr: net.HardwareAddr{0x00, 0x00, 0x00, 0x00, 0x00, 0x02}}
+
+	for name, leased := range map[string]bool{"lease": true, "reservation": false} {
+		t.Run(name, func(t *testing.T) {
+			forEachDriver(t, func(t *testing.T, store storage.LeaseStorage) {
+				require.NoError(t, store.Create(ctx, ip, lease.HardwareAddrID(client.HwAddr), leased, time.Now().Add(-time.Hour)))
+
+				db := storage.NewDatabase(store)
+				require.NoError(t, db.Reserve(ctx, ip, client))
+
+				assert.ErrorIs(t, db.Reserve(ctx, ip, other), lease.ErrAddressReserved)
+				_, err := db.Lease(ctx, ip, other, time.Hour, false)
+				assert.ErrorIs(t, err, lease.ErrAddressReserved)
+
+				leaseTime, err := db.Lease(ctx, ip, client, time.Hour, false)
+				require.NoError(t, err)
+				assert.Equal(t, time.Hour, leaseTime)
+			})
+		})
+	}
+}
+
 // TestLeaseReservedAddress checks that a client that leases the address it
 // reserved gets the full lease time, not what remains of its reservation.
 func TestLeaseReservedAddress(t *testing.T) {

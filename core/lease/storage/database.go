@@ -316,6 +316,10 @@ func (db *Database) deleteEntry(ctx context.Context, ip net.IP, id lease.ClientI
 	return nil
 }
 
+// offerTime is how long an address is reserved for a client that it was
+// offered to, which is how long the client has to request it.
+const offerTime = time.Minute
+
 // storedAddress handles an IP address whose leases and reservations are only
 // stored.
 type storedAddress struct {
@@ -348,28 +352,21 @@ func (a *storedAddress) reserve(ctx context.Context, cli lease.Client) error {
 			return err
 		}
 	} else if err == nil {
-		// The IP address is already leased  or reserved for this client. In case
-		// the reservation expired we'll update it's validity
-		//
-		// TODO(ppacher): what to do if it's already leased?
-		//
-		if time.Now().After(expiration) {
-			if !leased {
-				l.Debug().Msgf("updating expired reservation for %s", ip)
-				if err := db.store.Update(ctx, ip, id, false, time.Now().Add(time.Minute)); err != nil {
-					return err
-				}
-			} else {
-				l.Warn().Msgf("Reserving already leased IP address %s for client %s", ip.String(), cli.String())
-			}
-		} else {
+		// The IP address is already leased or reserved for this client
+		if time.Now().Before(expiration) {
 			l.Debug().Msgf("IP %s already reserved for %s", ip.String(), id)
+			return nil
 		}
 
-		return nil
+		// Its lease or reservation expired, so other clients could get the
+		// address. A lease becomes a reservation until the client leases
+		// the address again
+		l.Debug().Msgf("reserving IP %s for client %s again (leased = %v)", ip, id, leased)
+
+		return db.store.Update(ctx, ip, id, false, time.Now().Add(offerTime))
 	}
 
-	return db.store.Create(ctx, ip, id, false, time.Now().Add(time.Minute))
+	return db.store.Create(ctx, ip, id, false, time.Now().Add(offerTime))
 }
 
 func (a *storedAddress) leaseTo(ctx context.Context, cli lease.Client, leaseTime time.Duration, renew bool) (time.Duration, error) {

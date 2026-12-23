@@ -832,6 +832,35 @@ func TestLeaseTimeOfKeptLease(t *testing.T) {
 	assert.Greater(t, ack.IPAddressLeaseTime(0), 59*time.Minute)
 }
 
+// TestOfferExpiredLease checks that a client that is offered the address of
+// its lease that expired can request it: the server should not offer the
+// address to another client before (RFC 2131, section 4.3.1).
+func TestOfferExpiredLease(t *testing.T) {
+	conn := newFakeConn()
+	app := startAppWithConn(t, servingDhcpfile, conn)
+
+	client := net.HardwareAddr{0x00, 0xaa, 0xbb, 0xcc, 0xdd, 0x01}
+	other := net.HardwareAddr{0x00, 0xaa, 0xbb, 0xcc, 0xdd, 0x02}
+	ip := net.IP{127, 0, 0, 100}
+
+	_, err := app.Servers[0].Database.Lease(context.Background(), ip, lease.NewClient(client), -time.Hour, true)
+	require.NoError(t, err)
+
+	discover, err := dhcpv4.NewDiscovery(client)
+	require.NoError(t, err)
+	offer := conn.exchange(t, discover)
+	assert.Equal(t, ip.String(), offer.YourIPAddr.String())
+
+	// another client gets another address
+	conn.leaseAddress(t, other, "127.0.0.101")
+
+	request, err := dhcpv4.NewRequestFromOffer(offer)
+	require.NoError(t, err)
+	ack := conn.exchange(t, request)
+	assert.Equal(t, dhcpv4.MessageTypeAck, ack.MessageType())
+	assert.Equal(t, ip.String(), ack.YourIPAddr.String())
+}
+
 // send sends msg to the server, from the address from, without waiting for
 // a response.
 func (c *fakeConn) send(t *testing.T, msg *dhcpv4.DHCPv4, from net.IP) {
