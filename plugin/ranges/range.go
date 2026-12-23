@@ -72,6 +72,11 @@ func (p *RangePlugin) Provision(ctx caddy.Context) error {
 		if err := r.Validate(); err != nil {
 			return fmt.Errorf("invalid IP range %v: %w", r, err)
 		}
+
+		// clients can't use other addresses with the subnet mask they get
+		if !srv.Network.Contains(r.Start) || !srv.Network.Contains(r.End) {
+			return fmt.Errorf("IP range %v is not part of the subnet %s of the server", r, srv.Network.String())
+		}
 	}
 
 	p.Network = srv.Network

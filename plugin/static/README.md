@@ -32,7 +32,7 @@ static MAC IP
 where
 
 * **MAC** is the MAC address of the client (like "aa:bb:cc:dd:ee:ff") and
-* **IP** is the IP address that should be assigned (like "192.168.0.10")
+* **IP** is the IP address that should be assigned (like "192.168.0.10"). It must be an address of the subnet of the server block
 
 ## Examples
 

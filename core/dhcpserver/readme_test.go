@@ -69,11 +69,13 @@ var interfaceName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]*$`)
 
 // loopbackDhcpfile turns an example into a Dhcpfile that can be adapted on
 // any host. It puts an example that is a directive into a server block, and
-// replaces the addresses of server blocks with addresses of the loopback
-// interface, and interface names with lo, after checking that they are
-// valid.
+// replaces the addresses of server blocks, and those that clients get, with
+// addresses of the loopback interface, and interface names with lo, after
+// checking that they are valid.
 func loopbackDhcpfile(example string) (string, error) {
+	isDirective := false
 	if fields := strings.Fields(example); len(fields) > 0 && slices.Contains(dhcpserver.Directives, fields[0]) {
+		isDirective = true
 		example = "127.0.0.1/8 {\n" + example + "}\n"
 	}
 
@@ -92,6 +94,19 @@ func loopbackDhcpfile(example string) (string, error) {
 		keys, err := loopbackKeys(sb.GetKeysText(), hasInterface)
 		if err != nil {
 			return "", err
+		}
+
+		// the subnet that this host isn't on has its own addresses
+		key := sb.GetKeysText()[0]
+		if keys != key {
+			_, subnet, _ := net.ParseCIDR(key)
+			if isDirective {
+				subnet = nil
+			}
+
+			if err := loopbackAddresses(lines, sb.Segments, subnet); err != nil {
+				return "", err
+			}
 		}
 
 		if sb.HasBraces {
@@ -113,6 +128,35 @@ func loopbackDhcpfile(example string) (string, error) {
 	}
 
 	return strings.Join(lines, "\n"), nil
+}
+
+// loopbackAddresses replaces the addresses that clients get, which are those
+// of the static and range directives of segments, with addresses of the
+// loopback interface in lines. They must be part of the subnet of the server
+// block, unless that is nil.
+func loopbackAddresses(lines []string, segments []caddyfile.Segment, subnet *net.IPNet) error {
+	for _, seg := range segments {
+		if d := seg.Directive(); d != "static" && d != "range" {
+			continue
+		}
+
+		for _, token := range seg[1:] {
+			// the others are MAC addresses
+			ip := net.ParseIP(token.Text).To4()
+			if ip == nil {
+				continue
+			}
+
+			if subnet != nil && !subnet.Contains(ip) {
+				return fmt.Errorf("%s is not part of the subnet %s", ip, subnet)
+			}
+
+			line := &lines[token.Line-1]
+			*line = strings.Replace(*line, token.Text, net.IP{127, ip[1], ip[2], ip[3]}.String(), 1)
+		}
+	}
+
+	return nil
 }
 
 // loopbackKeys returns the keys of a server block for the loopback interface.

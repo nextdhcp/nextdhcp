@@ -68,6 +68,8 @@ range START_IP END_IP
 * **START_IP** is the (inclusive) start IP of the range (like `192.168.0.1`)
 * **END_IP** is the (inclusive) end IP of the range (like `192.168.0.100`)
 
+Both must be addresses of the subnet of the server block: NextDHCP fails to load a Dhcpfile with a range outside of it.
+
 ## Examples
 
 The following example allows dynamic clients to receive IP addresses from two different pools:
