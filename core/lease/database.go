@@ -24,9 +24,10 @@ var (
 	// reserved, which only the configuration can change
 	ErrStaticReservation = errors.New("IP is statically reserved")
 
-	// ErrNoHardwareAddress indicates that the client has no hardware
-	// address, which lease databases identify clients by
-	ErrNoHardwareAddress = errors.New("client has no hardware address")
+	// ErrNoHardwareAddress indicates that the client has neither a client
+	// identifier nor a hardware address, which lease databases identify
+	// clients by
+	ErrNoHardwareAddress = errors.New("client has neither a client identifier nor a hardware address")
 
 	// ErrAddressExcluded indicates that the IP address is excluded from
 	// the addresses that clients get, for example because the server uses
@@ -168,12 +169,12 @@ func (r ClientRecord) Current(now time.Time) bool {
 // they only do if they have a record of the client (RFC 2131, section
 // 4.3.2).
 type ClientFinder interface {
-	// ClientRecords returns the records the database has of cli, which
-	// is identified by its hardware address: the IP address that is
-	// leased to it or reserved for it, and its static address, each if
-	// it has one. Leases and reservations that expired are returned as
-	// well, as long as the database has them. There are no records of a
-	// client without hardware address
+	// ClientRecords returns the records the database has of cli: the IP
+	// address that is leased to it or reserved for it, and its static
+	// address, which its hardware address has, each if it has one. Leases
+	// and reservations that expired are returned as well, as long as the
+	// database has them. There are no records of a client without ID and
+	// hardware address
 	ClientRecords(ctx context.Context, cli Client) ([]ClientRecord, error)
 }
 

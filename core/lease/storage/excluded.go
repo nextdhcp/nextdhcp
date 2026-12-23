@@ -76,8 +76,8 @@ func (a *excludedAddress) refuse(ctx context.Context, cli lease.Client) error {
 	l := dhcpLog.With(ctx, a.db.l)
 	id := idOf(cli)
 
-	// Database refuses clients without hardware address, whose empty client
-	// ID would delete the entry of any client
+	// Database refuses clients without ID, which would delete the entry of
+	// any client
 	switch err := a.db.store.Delete(ctx, a.ip, id); {
 	case err == nil:
 		l.Info().Msgf("removed lease or reservation of IP %s for client %s: %s", a.ip, id, a.reason)

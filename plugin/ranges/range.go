@@ -78,10 +78,9 @@ func (p *RangePlugin) Wrap(next plugin.Handler) plugin.Handler {
 	return p
 }
 
-func (p *RangePlugin) findUnboundAddr(ctx context.Context, mac net.HardwareAddr, requested net.IP, db lease.Database) net.IP {
+func (p *RangePlugin) findUnboundAddr(ctx context.Context, cli lease.Client, requested net.IP, db lease.Database) net.IP {
 	l := log.With(ctx, p.L)
-
-	cli := lease.NewClient(mac)
+	mac := cli.HwAddr
 
 	// if there's a requested IP address will try that first if it's part of our range
 	// if there's a requested address that's not in our ranges will do nothing as another
@@ -101,7 +100,7 @@ func (p *RangePlugin) findUnboundAddr(ctx context.Context, mac net.HardwareAddr,
 		}
 		l.Warn().Msgf("%s requested previous IP address %s but we failed to reserve it: %s", mac, requested, err.Error())
 
-		// no address can be reserved for a client without hardware address
+		// no address can be reserved for a client that can't be identified
 		if errors.Is(err, lease.ErrNoHardwareAddress) {
 			return nil
 		}
@@ -115,15 +114,15 @@ func (p *RangePlugin) findUnboundAddr(ctx context.Context, mac net.HardwareAddr,
 			ip := r.ByIdx(idx)
 
 			err := db.Reserve(ctx, ip, cli)
-			if err != nil && !released && p.releaseOutsideRanges(ctx, mac, err, db) {
+			if err != nil && !released && p.releaseOutsideRanges(ctx, cli, err, db) {
 				released = true
 				err = db.Reserve(ctx, ip, cli)
 			}
 
 			if err != nil {
 				// failed to reserve the IP address. No other address can
-				// be reserved after a context error, or for a client
-				// without hardware address
+				// be reserved after a context error, or for a client that
+				// can't be identified
 				if err == context.DeadlineExceeded || err == context.Canceled || errors.Is(err, lease.ErrNoHardwareAddress) {
 					return nil
 				}
@@ -141,31 +140,31 @@ func (p *RangePlugin) findUnboundAddr(ctx context.Context, mac net.HardwareAddr,
 }
 
 // releaseOutsideRanges releases the lease or reservation of an IP address
-// outside the ranges that keeps the client with mac from reserving an address
+// outside the ranges that keeps the client cli from reserving an address
 // of the ranges, as err says, and reports whether it did. Storages hold a
 // single lease or reservation per client, and the client asks for a new
 // address. Nothing else releases such an address, for example the static
 // address of a client that was removed from the configuration.
-func (p *RangePlugin) releaseOutsideRanges(ctx context.Context, mac net.HardwareAddr, err error, db lease.Database) bool {
+func (p *RangePlugin) releaseOutsideRanges(ctx context.Context, cli lease.Client, err error, db lease.Database) bool {
 	var duplicate *storage.ErrDuplicateClientID
 	if !errors.As(err, &duplicate) || duplicate.IP == nil || p.Ranges.Contains(duplicate.IP) {
 		return false
 	}
 
 	l := log.With(ctx, p.L)
-	cli := lease.NewClient(mac)
 	if err := db.Release(ctx, duplicate.IP, &cli); err != nil {
-		l.Error().Msgf("%s: failed to release IP %s outside the ranges: %s", mac, duplicate.IP, err.Error())
+		l.Error().Msgf("%s: failed to release IP %s outside the ranges: %s", cli.HwAddr, duplicate.IP, err.Error())
 		return false
 	}
 
-	l.Info().Msgf("%s: released IP %s, which is outside the ranges, for a new address", mac, duplicate.IP)
+	l.Info().Msgf("%s: released IP %s, which is outside the ranges, for a new address", cli.HwAddr, duplicate.IP)
 
 	return true
 }
 
 func (p *RangePlugin) findAndPrepareResponse(ctx context.Context, req, res *dhcpv4.DHCPv4, requested net.IP, db lease.Database) bool {
-	ip := p.findUnboundAddr(ctx, req.ClientHWAddr, requested, db)
+	cli := lease.ClientOf(req)
+	ip := p.findUnboundAddr(ctx, cli, requested, db)
 	if ip != nil {
 		l := log.With(ctx, p.L)
 		l.Debug().Msgf("found unbound address for %s: %s", req.ClientHWAddr, ip)
@@ -176,7 +175,7 @@ func (p *RangePlugin) findAndPrepareResponse(ctx context.Context, req, res *dhcp
 		// of it when it requests the address, so that's what it's offered
 		// (RFC 2131, section 4.3.1)
 		leaseTime := res.IPAddressLeaseTime(dhcpserver.DefaultLeaseTime)
-		if r, ok := p.record(ctx, db, lease.NewClient(req.ClientHWAddr), ip); ok && r.Leased && r.Expires != nil {
+		if r, ok := p.record(ctx, db, cli, ip); ok && r.Leased && r.Expires != nil {
 			if remaining := time.Until(*r.Expires); remaining >= time.Second {
 				leaseTime = remaining
 			}
@@ -192,7 +191,7 @@ func (p *RangePlugin) findAndPrepareResponse(ctx context.Context, req, res *dhcp
 func (p *RangePlugin) ServeDHCP(ctx context.Context, req, res *dhcpv4.DHCPv4) error {
 	l := log.With(ctx, p.L)
 	db := lease.GetDatabase(ctx)
-	cli := lease.NewClient(req.ClientHWAddr)
+	cli := lease.ClientOf(req)
 
 	if dhcpserver.Discover(req) {
 		if p.findAndPrepareResponse(ctx, req, res, req.RequestedIPAddress(), db) {

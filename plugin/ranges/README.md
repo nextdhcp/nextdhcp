@@ -21,6 +21,12 @@ IP addresses that the [*static*](../static) plugin of the server block assigns t
 leased to other clients. Neither are the address of the server itself and the network and broadcast
 addresses of the subnet, which a range may include.
 
+NextDHCP tells clients apart by the client identifier they send (option 61), as RFC 2131 requires, and by
+their MAC address if they don't send one. So a computer that sends another identifier than before, for
+example as its operating system was installed anew, is another client and may get another address, while
+a client that keeps its identifier keeps its address if its network interface is replaced. The
+[*static*](../static) plugin always goes by the MAC address.
+
 A client that reboots asks to keep the address it had, without naming a server. NextDHCP only answers
 it if the lease database has a record of the client, as RFC 2131 requires: it acknowledges the address
 if the client still has it, and refuses it with a DHCPNAK if the client has another one. If NextDHCP

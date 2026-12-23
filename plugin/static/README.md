@@ -12,7 +12,7 @@ draft: false
 
 ## Description
 
-The *static* plugin allows configuration of static IP address based on the MAC address of the requesting client.
+The *static* plugin allows configuration of static IP address based on the MAC address of the requesting client, whatever client identifier (option 61) it sends.
 
 The IP addresses are reserved for their clients in the lease database, so other plugins, like [*range*](../ranges), never lease them to other clients, even if they are part of one of their ranges. The address of the server itself and the network and broadcast addresses of the subnet can't be assigned to a client: NextDHCP fails to load a Dhcpfile that does.
 

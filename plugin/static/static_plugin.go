@@ -52,7 +52,7 @@ func (s *Plugin) ServeDHCP(ctx context.Context, req, res *dhcpv4.DHCPv4) error {
 	}
 
 	l := log.With(ctx, s.L)
-	cli := lease.NewClient(req.ClientHWAddr)
+	cli := lease.ClientOf(req)
 	leaseTime := res.IPAddressLeaseTime(dhcpserver.DefaultLeaseTime)
 
 	if dhcpserver.Request(req) {
@@ -129,7 +129,7 @@ func (s *Plugin) refuseStaticOfOther(ctx context.Context, req, res *dhcpv4.DHCPv
 
 	l := log.With(ctx, s.L)
 
-	_, err := s.Config.Database.Lease(ctx, ip, lease.NewClient(req.ClientHWAddr), res.IPAddressLeaseTime(dhcpserver.DefaultLeaseTime), false)
+	_, err := s.Config.Database.Lease(ctx, ip, lease.ClientOf(req), res.IPAddressLeaseTime(dhcpserver.DefaultLeaseTime), false)
 	if err != nil && !errors.Is(err, lease.ErrAddressReserved) {
 		l.Warn().Msgf("%s: failed to end the lease of IP %s, the static IP of client %s: %s", req.ClientHWAddr, ip, owner, err.Error())
 	}

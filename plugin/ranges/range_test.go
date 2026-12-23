@@ -49,8 +49,9 @@ func TestRangeValidation(t *testing.T) {
 }
 
 // TestFindUnboundAddrWithoutHardwareAddress checks that the plugin stops
-// looking for an address for a client without hardware address once the
-// database refuses the client, instead of trying each address of its ranges.
+// looking for an address for a client without client identifier and hardware
+// address once the database refuses the client, instead of trying each
+// address of its ranges.
 func TestFindUnboundAddrWithoutHardwareAddress(t *testing.T) {
 	p := &RangePlugin{
 		Ranges: iprange.IPRanges{{Start: net.IP{10, 0, 0, 1}, End: net.IP{10, 0, 0, 100}}},
@@ -60,7 +61,7 @@ func TestFindUnboundAddrWithoutHardwareAddress(t *testing.T) {
 		db := new(mockdb.MockDatabase)
 		db.On("Reserve", mock.Anything, mock.Anything).Return(lease.ErrNoHardwareAddress)
 
-		assert.Nil(t, p.findUnboundAddr(context.Background(), net.HardwareAddr{}, requested, db))
+		assert.Nil(t, p.findUnboundAddr(context.Background(), lease.Client{}, requested, db))
 		db.AssertNumberOfCalls(t, "Reserve", 1)
 	}
 }

@@ -485,7 +485,7 @@ func (s *Server) hasNoRecord(ctx context.Context, req *dhcpv4.DHCPv4) bool {
 		return true
 	}
 
-	records, err := finder.ClientRecords(ctx, lease.NewClient(req.ClientHWAddr))
+	records, err := finder.ClientRecords(ctx, lease.ClientOf(req))
 	if err != nil {
 		l := log.With(ctx, s.logger)
 		l.Warn().Msgf("failed to look up the records of the client that asks for IP %s: %s", ip, err.Error())
