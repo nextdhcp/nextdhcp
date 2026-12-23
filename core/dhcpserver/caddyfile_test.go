@@ -26,6 +26,7 @@ const allDirectives = `
 	bootfile {
 		bios pxelinux.0
 		uefi bootx64.efi
+		uefi-arm64 bootaa64.efi
 	}
 	next-server 127.0.0.2
 	servername nextdhcp

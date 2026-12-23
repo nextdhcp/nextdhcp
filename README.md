@@ -97,7 +97,7 @@ NextDHCP then stops serving and starts again with the new configuration, so the 
 - [**ifname**](./plugin/ifname) - sets the network interface a given subnet should be served on
 - [**lease**](./plugin/lease) - configures the lease time
 - [**nextserver**](./plugin/nextserver) - advertise a TFTP boot server. Without it, clients that get the name of a boot file are told to boot from NextDHCP's own host
-- [**bootfile**](./plugin/bootfile) - set the boot file for network-booting (PXE) clients, separately for BIOS and UEFI
+- [**bootfile**](./plugin/bootfile) - set the boot file for network-booting (PXE) clients, separately for BIOS, UEFI and UEFI on ARM64
 - [**option**](./plugin/option) - configure any DHCP options
 - [**probe**](./plugin/probe) - turn off the check whether a device already uses a new IP address
 - [**ranges**](./plugin/ranges) - lease IP addresses from pre-defined IP ranges

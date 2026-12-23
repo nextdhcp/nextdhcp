@@ -20,6 +20,7 @@ import (
 	7    EFI BC
 	8    EFI Xscale
 	9    EFI x86-64
+	11   EFI ARM64
 ***/
 
 var errNoClientARCH = errors.New("no client arch")
@@ -32,6 +33,9 @@ const (
 	BIOS BootMode = "bios"
 	// UEFI uefi boot
 	UEFI BootMode = "uefi"
+	// UEFIARM64 uefi boot of ARM64 computers, which need other boot files
+	// than the x86 ones that UEFI is for
+	UEFIARM64 BootMode = "uefi-arm64"
 )
 
 // GetBootFileOpt returns option of DHCPs
@@ -80,6 +84,8 @@ func (p *Plugin) parseBootFileName(req *dhcpv4.DHCPv4) string {
 		fallthrough
 	case iana.EFI_X86_64:
 		bootFile = p.Bootfile[UEFI]
+	case iana.EFI_ARM64:
+		bootFile = p.Bootfile[UEFIARM64]
 	}
 
 	p.L.Debug().Msgf("receive client request with client_archs option: %s, dhcp server set boot-file-name as %s",

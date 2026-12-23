@@ -13,7 +13,11 @@ import (
 )
 
 func TestBootfileServeDHCP(t *testing.T) {
+	// a computer can't run the boot files for another architecture
+	bootFiles := map[BootMode]string{BIOS: "pxelinux.0", UEFI: "bootx64.efi", UEFIARM64: "bootaa64.efi"}
+
 	for name, tc := range map[string]struct {
+		bootFiles map[BootMode]string // bootFiles if not set
 		modifiers []dhcpv4.Modifier
 		bootFile  string
 	}{
@@ -28,11 +32,23 @@ func TestBootfileServeDHCP(t *testing.T) {
 			modifiers: []dhcpv4.Modifier{dhcpv4.WithOption(dhcpv4.OptClientArch(iana.EFI_X86_64))},
 			bootFile:  "bootx64.efi",
 		},
+		"UEFI on ARM64": {
+			modifiers: []dhcpv4.Modifier{dhcpv4.WithOption(dhcpv4.OptClientArch(iana.EFI_ARM64))},
+			bootFile:  "bootaa64.efi",
+		},
+		"UEFI on ARM64, only configured for x86": {
+			bootFiles: map[BootMode]string{BIOS: "pxelinux.0", UEFI: "bootx64.efi"},
+			modifiers: []dhcpv4.Modifier{dhcpv4.WithOption(dhcpv4.OptClientArch(iana.EFI_ARM64))},
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
+			if tc.bootFiles == nil {
+				tc.bootFiles = bootFiles
+			}
+
 			nextCalled := false
 			p := &Plugin{
-				Bootfile: map[BootMode]string{BIOS: "pxelinux.0", UEFI: "bootx64.efi"},
+				Bootfile: tc.bootFiles,
 				Next: test.HandlerFunc(func(context.Context, *dhcpv4.DHCPv4, *dhcpv4.DHCPv4) error {
 					nextCalled = true
 					return nil

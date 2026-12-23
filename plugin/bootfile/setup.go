@@ -2,6 +2,7 @@ package bootfile
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 
 	"github.com/caddyserver/caddy/v2"
@@ -20,8 +21,8 @@ func init() {
 // Plugin allows to configure and set arbitrary DHCP
 // options. It implements the plugin.Handler interface
 type Plugin struct {
-	// Bootfile maps the boot modes "bios" and "uefi" to the boot file
-	// clients that boot in that mode get.
+	// Bootfile maps the boot modes "bios", "uefi" and "uefi-arm64" to the
+	// boot file clients that boot in that mode get.
 	Bootfile map[BootMode]string `json:"bootfile,omitempty"`
 
 	Next plugin.Handler `json:"-"`
@@ -106,8 +107,10 @@ func (p *Plugin) parseBootFile(name string, values []string) error {
 		p.Bootfile[BIOS] = values[0]
 	case "uefi":
 		p.Bootfile[UEFI] = values[0]
+	case "uefi-arm64":
+		p.Bootfile[UEFIARM64] = values[0]
 	default:
-		return errors.New("unknown boot mode")
+		return fmt.Errorf("unknown boot mode %s: it must be bios, legacy, uefi or uefi-arm64", name)
 	}
 	return nil
 }
