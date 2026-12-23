@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"time"
 
 	"github.com/caddyserver/caddy/v2"
@@ -78,65 +79,131 @@ func (p *RangePlugin) Wrap(next plugin.Handler) plugin.Handler {
 	return p
 }
 
-func (p *RangePlugin) findUnboundAddr(ctx context.Context, cli lease.Client, requested net.IP, db lease.Database) net.IP {
+// findUnboundAddr reserves an IP address of the ranges for the client cli, and
+// returns it. It fails with lease.ErrNoIPAvailable if there is none. The
+// address is chosen in the order that RFC 2131, section 4.3.1, has:
+//
+//   - the current address of the client
+//   - its previous address, whose lease expired or that it released
+//   - the address it requested, if it's one of the ranges
+//   - an address that no client had, as far as the lease database knows
+//   - the address that wasn't leased for the longest time
+//
+// The first two are the addresses that the lease database has on record for
+// the client. An address that isn't available to it is skipped.
+func (p *RangePlugin) findUnboundAddr(ctx context.Context, cli lease.Client, requested net.IP, db lease.Database) (net.IP, error) {
 	l := log.With(ctx, p.L)
-	mac := cli.HwAddr
-
-	// if there's a requested IP address will try that first if it's part of our range
-	// if there's a requested address that's not in our ranges will do nothing as another
-	// middleware might handle the request
-	if ipIsSet(requested) {
-		if !p.Ranges.Contains(requested) {
-			// we cannot serve the requested IP address
-			// may another middleware can
-			l.Warn().Msgf("%s requsted %s which is not in our defined range", mac, requested)
-			return nil
-		}
-
-		err := db.Reserve(ctx, requested, cli)
-		if err == nil {
-			l.Debug().Msgf("%s requested previous IP address %s", mac, requested)
-			return requested
-		}
-		l.Warn().Msgf("%s requested previous IP address %s but we failed to reserve it: %s", mac, requested, err.Error())
-
-		// no address can be reserved for a client that can't be identified
-		if errors.Is(err, lease.ErrNoHardwareAddress) {
-			return nil
-		}
-
-		// TODO(ppacher): should we check for context errors here?
-	}
 
 	released := false
+
+	// reserve reports whether it reserved ip for the client. It fails if no
+	// other address can be reserved for the client either
+	reserve := func(ip net.IP) (bool, error) {
+		err := db.Reserve(ctx, ip, cli)
+		if err != nil && !released && p.releaseOutsideRanges(ctx, cli, err, db) {
+			released = true
+			err = db.Reserve(ctx, ip, cli)
+		}
+
+		switch {
+		case err == nil:
+			return true, nil
+		case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled), errors.Is(err, lease.ErrNoHardwareAddress):
+			return false, err
+		}
+
+		l.Debug().Msgf("%s: IP %s is not available: %s", cli.HwAddr, ip, err.Error())
+
+		return false, nil
+	}
+
+	var preferred []net.IP
+	for _, r := range p.records(ctx, db, cli) {
+		preferred = append(preferred, r.IP)
+	}
+	if ipIsSet(requested) {
+		preferred = append(preferred, requested)
+	}
+
+	for _, ip := range preferred {
+		if !p.Ranges.Contains(ip) {
+			l.Debug().Msgf("%s: IP %s is not in the ranges %s", cli.HwAddr, ip, p.Ranges)
+			continue
+		}
+
+		if ok, err := reserve(ip); ok || err != nil {
+			return ip, err
+		}
+	}
+
+	used, expired := p.addresses(ctx, db)
+
 	for _, r := range p.Ranges {
 		for idx := 0; idx < r.Len(); idx++ {
 			ip := r.ByIdx(idx)
-
-			err := db.Reserve(ctx, ip, cli)
-			if err != nil && !released && p.releaseOutsideRanges(ctx, cli, err, db) {
-				released = true
-				err = db.Reserve(ctx, ip, cli)
-			}
-
-			if err != nil {
-				// failed to reserve the IP address. No other address can
-				// be reserved after a context error, or for a client that
-				// can't be identified
-				if err == context.DeadlineExceeded || err == context.Canceled || errors.Is(err, lease.ErrNoHardwareAddress) {
-					return nil
-				}
-
+			if used[ip.String()] {
 				continue
 			}
 
-			// we successfully reserved the IP address for the client
-			return ip
+			if ok, err := reserve(ip); ok || err != nil {
+				return ip, err
+			}
 		}
 	}
 
-	// we failed to find a leasable address
-	return nil
+	for _, ip := range expired {
+		if ok, err := reserve(ip); ok || err != nil {
+			return ip, err
+		}
+	}
+
+	return nil, lease.ErrNoIPAvailable
+}
+
+// addresses returns the IP addresses that the lease database has entries of,
+// in the form that net.IP.String returns, and those addresses of the ranges
+// whose lease or reservation expired, the one that expired first at first. It
+// leaves out entries that the database fails to list.
+func (p *RangePlugin) addresses(ctx context.Context, db lease.Database) (used map[string]bool, expired []net.IP) {
+	l := log.With(ctx, p.L)
+
+	type entry struct {
+		ip      net.IP
+		expires time.Time
+	}
+
+	var ended []entry
+	used = make(map[string]bool)
+
+	add := func(ip net.IP, expires *time.Time) {
+		used[ip.String()] = true
+		if expires != nil && !time.Now().Before(*expires) && p.Ranges.Contains(ip) {
+			ended = append(ended, entry{ip.To4(), *expires})
+		}
+	}
+
+	leases, err := db.Leases(ctx)
+	if err != nil {
+		l.Warn().Msgf("failed to list the leases: %s", err.Error())
+	}
+	for _, e := range leases {
+		add(e.Address, &e.Expires)
+	}
+
+	reserved, err := db.ReservedAddresses(ctx)
+	if err != nil {
+		l.Warn().Msgf("failed to list the reserved addresses: %s", err.Error())
+	}
+	for _, e := range reserved {
+		add(e.IP, e.Expires)
+	}
+
+	slices.SortStableFunc(ended, func(a, b entry) int { return a.expires.Compare(b.expires) })
+	for _, e := range ended {
+		expired = append(expired, e.ip)
+	}
+
+	return used, expired
 }
 
 // releaseOutsideRanges releases the lease or reservation of an IP address
@@ -162,29 +229,33 @@ func (p *RangePlugin) releaseOutsideRanges(ctx context.Context, cli lease.Client
 	return true
 }
 
-func (p *RangePlugin) findAndPrepareResponse(ctx context.Context, req, res *dhcpv4.DHCPv4, requested net.IP, db lease.Database) bool {
-	cli := lease.ClientOf(req)
-	ip := p.findUnboundAddr(ctx, cli, requested, db)
-	if ip != nil {
-		l := log.With(ctx, p.L)
-		l.Debug().Msgf("found unbound address for %s: %s", req.ClientHWAddr, ip)
-		res.YourIPAddr = ip
-		dhcpserver.SetSubnetMask(req, res, p.Network.Mask)
-
-		// a client that still has a lease of the address gets what remains
-		// of it when it requests the address, so that's what it's offered
-		// (RFC 2131, section 4.3.1)
-		leaseTime := res.IPAddressLeaseTime(dhcpserver.DefaultLeaseTime)
-		if r, ok := p.record(ctx, db, cli, ip); ok && r.Leased && r.Expires != nil {
-			if remaining := time.Until(*r.Expires); remaining >= time.Second {
-				leaseTime = remaining
-			}
-		}
-		res.UpdateOption(dhcpv4.OptIPAddressLeaseTime(leaseTime))
-
-		return true
+// offer makes res the response that offers cli, the client that sent the
+// DHCPDISCOVER req, an address of the ranges. It fails if there is none for
+// the client.
+func (p *RangePlugin) offer(ctx context.Context, req, res *dhcpv4.DHCPv4, cli lease.Client, db lease.Database) error {
+	ip, err := p.findUnboundAddr(ctx, cli, req.RequestedIPAddress(), db)
+	if err != nil {
+		return err
 	}
-	return false
+
+	l := log.With(ctx, p.L)
+	l.Debug().Msgf("found unbound address for %s: %s", req.ClientHWAddr, ip)
+
+	res.YourIPAddr = ip
+	dhcpserver.SetSubnetMask(req, res, p.Network.Mask)
+
+	// a client that still has a lease of the address gets what remains of it
+	// when it requests the address, so that's what it's offered (RFC 2131,
+	// section 4.3.1)
+	leaseTime := res.IPAddressLeaseTime(dhcpserver.DefaultLeaseTime)
+	if r, ok := p.record(ctx, db, cli, ip); ok && r.Leased && r.Expires != nil {
+		if remaining := time.Until(*r.Expires); remaining >= time.Second {
+			leaseTime = remaining
+		}
+	}
+	res.UpdateOption(dhcpv4.OptIPAddressLeaseTime(leaseTime))
+
+	return nil
 }
 
 // ServeDHCP implements the plugin.Handler interface and served DHCP requests
@@ -194,32 +265,21 @@ func (p *RangePlugin) ServeDHCP(ctx context.Context, req, res *dhcpv4.DHCPv4) er
 	cli := lease.ClientOf(req)
 
 	if dhcpserver.Discover(req) {
-		if p.findAndPrepareResponse(ctx, req, res, req.RequestedIPAddress(), db) {
+		err := p.offer(ctx, req, res, cli, db)
+		switch {
+		case err == nil:
 			return nil
+		case errors.Is(err, lease.ErrNoIPAvailable):
+			l.Warn().Msgf("no IP address of the ranges %s is available for %s", p.Ranges, req.ClientHWAddr)
+		default:
+			l.Warn().Msgf("failed to find an IP address for %s: %s", req.ClientHWAddr, err.Error())
 		}
-		l.Debug().Msgf("failed to find address for %s", req.ClientHWAddr)
-
-		// Since we are the last plugin in the middleware chain we should do
-		// our best to find an IP address for that client. That means ingoring the
-		// requested IP address and trying again (it might be the prefered one from
-		// a different network the client was previously attached to)
-
-		// TODO(ppacher): should we try to call though the plugin-chain before trying this?
-		// Is it really safe to assume we are the last one?
-
-		if ipIsSet(req.RequestedIPAddress()) {
-			if p.findAndPrepareResponse(ctx, req, res, nil, db) {
-				return nil
-			}
-		}
-
-	} else
+	}
 
 	// for DHCPREQUEST we try to actually lease the IP address
 	// and send a DHCPACK if we succeeded. In any error case
 	// we will NOT send a NAK as a middleware below us
 	// may succeed in leasing the address
-
 	if dhcpserver.Request(req) {
 		state := "binding"
 		ip := req.RequestedIPAddress()
@@ -283,42 +343,22 @@ func (p *RangePlugin) ServeDHCP(ctx context.Context, req, res *dhcpv4.DHCPv4) er
 			}
 
 			l.Error().Msgf("%s: failed to lease requested ip %s: %s", req.ClientHWAddr, ip, err.Error())
-			p.logAddressReservedError(ctx, err, db, ip, req)
+			if errors.Is(err, lease.ErrAddressReserved) {
+				p.logHolder(ctx, db, ip)
+			}
 		}
-	} else
-
-	// If it's a DHCPRELEASE message and part of our range we'll release it,
-	// if it's leased to the client
-	if dhcpserver.Release(req) && p.Ranges.Contains(req.ClientIPAddr) {
-		if err := db.Release(ctx, req.ClientIPAddr, &cli); err != nil {
-			return err
-		}
-
-		// No response should be sent for DHCPRELEASE messages
-		return dhcpserver.ErrNoResponse
-	} else
-
-	// A client that found that another device uses the address it was given
-	// declines it, so the address isn't leased for a while
-	if dhcpserver.Decline(req) && p.Ranges.Contains(req.RequestedIPAddress()) {
-		if err := p.decline(ctx, db, req.RequestedIPAddress(), cli); err != nil {
-			return err
-		}
-
-		// No response should be sent for DHCPDECLINE messages
-		return dhcpserver.ErrNoResponse
 	}
 
 	return p.Next.ServeDHCP(ctx, req, res)
 }
 
-// record returns the record that the lease database has of ip for cli: its
-// lease, also if it expired, or its reservation of the address. ok is false if
-// there's none, or if the database can't tell, or fails to.
-func (p *RangePlugin) record(ctx context.Context, db lease.Database, cli lease.Client, ip net.IP) (record lease.ClientRecord, ok bool) {
+// records returns the records that the lease database has of cli: its lease,
+// also if it expired, or the address that is reserved for it. There are none
+// if the database can't tell, or fails to.
+func (p *RangePlugin) records(ctx context.Context, db lease.Database, cli lease.Client) []lease.ClientRecord {
 	finder, ok := db.(lease.ClientFinder)
 	if !ok {
-		return lease.ClientRecord{}, false
+		return nil
 	}
 
 	records, err := finder.ClientRecords(ctx, cli)
@@ -326,10 +366,16 @@ func (p *RangePlugin) record(ctx context.Context, db lease.Database, cli lease.C
 		l := log.With(ctx, p.L)
 		l.Warn().Msgf("%s: failed to look up the records of the client: %s", cli.HwAddr, err.Error())
 
-		return lease.ClientRecord{}, false
+		return nil
 	}
 
-	for _, r := range records {
+	return records
+}
+
+// record returns the record that the lease database has of ip for cli, see
+// records. ok is false if there is none.
+func (p *RangePlugin) record(ctx context.Context, db lease.Database, cli lease.Client, ip net.IP) (record lease.ClientRecord, ok bool) {
+	for _, r := range p.records(ctx, db, cli) {
 		if r.IP.Equal(ip) {
 			return r, true
 		}
@@ -338,52 +384,28 @@ func (p *RangePlugin) record(ctx context.Context, db lease.Database, cli lease.C
 	return lease.ClientRecord{}, false
 }
 
-// declineTime is how long an IP address that a client declined isn't leased.
-// The device that uses it may have it configured, so another client would
-// find it in use too.
-const declineTime = time.Hour
-
-// decline keeps ip, which cli declined, from being leased for declineTime,
-// and warns that another device on the network uses it, as RFC 2131 asks.
-func (p *RangePlugin) decline(ctx context.Context, db lease.Database, ip net.IP, cli lease.Client) error {
+// logHolder logs which client has ip, which another client was refused.
+func (p *RangePlugin) logHolder(ctx context.Context, db lease.Database, ip net.IP) {
 	l := log.With(ctx, p.L)
 
-	decliner, ok := db.(lease.Decliner)
-	if !ok {
-		return fmt.Errorf("%s declined IP %s, which another device uses, but the lease database (%T) can't keep it from being leased", cli.HwAddr, ip, db)
-	}
-
-	until := time.Now().Add(declineTime)
-	switch err := decliner.Decline(ctx, ip, cli, until); {
-	case errors.Is(err, lease.ErrStaticReservation):
-		l.Warn().Msgf("%s declined its static IP %s: another device on the network uses it", cli.HwAddr, ip)
-	case err != nil:
-		return fmt.Errorf("failed to decline IP %s for %s: %w", ip, cli.HwAddr, err)
-	default:
-		l.Warn().Msgf("%s declined IP %s: another device on the network uses it, so it isn't leased until %s", cli.HwAddr, ip, until.Format(time.RFC3339))
-	}
-
-	return nil
-}
-
-func (p *RangePlugin) logAddressReservedError(ctx context.Context, err error, db lease.Database, ip net.IP, req *dhcpv4.DHCPv4) {
-	l := log.With(ctx, p.L)
-	if err != lease.ErrAddressReserved {
-		return
-	}
-
-	reservedAddresses, raErr := db.ReservedAddresses(ctx)
-	if raErr == nil {
-		switch entry := reservedAddresses.FindIP(ip); {
-		case entry == nil:
-			l.Error().Msgf("%s: Database.Lease failed but IP %s is not reserved", req.ClientHWAddr, ip)
-		case entry.Expires == nil:
-			l.Error().Msgf("%s: IP %s is statically reserved for %s", req.ClientHWAddr, ip, entry.HwAddr)
-		default:
-			l.Error().Msgf("%s: IP %s is already reserved for %s and expires %s (expired=%v)", req.ClientHWAddr, ip, entry.Client, entry.Expires, entry.Expired(time.Now()))
+	leases, err := db.Leases(ctx)
+	for _, e := range leases {
+		if e.Address.Equal(ip) {
+			l.Info().Msgf("IP %s is leased to client %s until %s", ip, e.ID, e.Expires.Format(time.RFC3339))
+			return
 		}
-	} else {
-		l.Debug().Msgf("%s: failed to get list of reserved addresses: %s", req.ClientHWAddr, raErr)
+	}
+
+	reserved, reservedErr := db.ReservedAddresses(ctx)
+	switch r := reserved.FindIP(ip); {
+	case r == nil:
+		if err := errors.Join(err, reservedErr); err != nil {
+			l.Debug().Msgf("failed to look up the client that has IP %s: %s", ip, err.Error())
+		}
+	case r.Expires == nil:
+		l.Info().Msgf("IP %s is statically reserved for client %s", ip, r.HwAddr)
+	default:
+		l.Info().Msgf("IP %s is reserved for client %s until %s", ip, r.ID, r.Expires.Format(time.RFC3339))
 	}
 }
 

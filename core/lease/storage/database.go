@@ -369,17 +369,36 @@ func (db *Database) RemoveStaticConflicts(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
+// dropExpired removes the entry that the client id has for another address
+// than ip, if it expired, so that the client can get ip: storages hold one
+// entry per client, and the client doesn't use the other address anymore. It
+// fails with ErrDuplicateClientID if that entry hasn't expired.
+func (db *Database) dropExpired(ctx context.Context, ip net.IP, id lease.ClientID) error {
+	other, _, expiration, err := db.store.FindByID(ctx, id)
+	switch {
+	case IsNotFound(err):
+		return nil
+	case err != nil:
+		return err
+	case other.Equal(ip):
+		return nil
+	case time.Now().Before(expiration):
+		return &ErrDuplicateClientID{ClientID: id, IP: other}
+	}
+
+	l := dhcpLog.With(ctx, db.l)
+	l.Debug().Msgf("removing expired entry of IP %s for client %s, which gets IP %s", other, id, ip)
+
+	return db.deleteEntry(ctx, other, id)
+}
+
 // takeOver removes the expired lease or reservation of ip for the client
 // existing, so that the client id can get the address. Storages can't change
-// the client of an entry, and hold one entry per client, so it keeps the
-// expired entry, and fails with ErrDuplicateClientID, if the client id has an
-// entry for another address.
+// the client of an entry. It keeps the expired entry, and fails with
+// ErrDuplicateClientID, if the client id can't get the address anyway, as it
+// has another one.
 func (db *Database) takeOver(ctx context.Context, ip net.IP, existing, id lease.ClientID) error {
-	clientIP, _, _, err := db.store.FindByID(ctx, id)
-	switch {
-	case err == nil:
-		return &ErrDuplicateClientID{ClientID: id, IP: clientIP}
-	case !IsNotFound(err):
+	if err := db.dropExpired(ctx, ip, id); err != nil {
 		return err
 	}
 
@@ -387,6 +406,33 @@ func (db *Database) takeOver(ctx context.Context, ip net.IP, existing, id lease.
 	l.Debug().Msgf("removing expired entry of IP %s for client %s", ip, existing)
 
 	return db.deleteEntry(ctx, ip, existing)
+}
+
+// create stores an entry of ip for the client id, in place of an expired one
+// that the client has for another address.
+func (db *Database) create(ctx context.Context, ip net.IP, id lease.ClientID, leased bool, expiration time.Time) error {
+	if err := db.dropExpired(ctx, ip, id); err != nil {
+		return err
+	}
+
+	return db.store.Create(ctx, ip, id, leased, expiration)
+}
+
+// endEntry ends the lease or reservation of ip for the client id: it becomes
+// a reservation that expired, so other clients can get the address, but the
+// address stays on record for the client as long as none does. It fails with
+// ErrClientMismatch if the lease or reservation belongs to another client.
+func (db *Database) endEntry(ctx context.Context, ip net.IP, id lease.ClientID) error {
+	existing, _, _, err := db.store.FindByIP(ctx, ip)
+	switch {
+	case err != nil:
+		return err
+	case existing != id:
+		return ErrClientMismatch
+	}
+
+	// storages may round the time up to a whole second
+	return db.store.Update(ctx, ip, id, false, time.Now().Add(-time.Second))
 }
 
 // deleteEntry deletes the lease or reservation of ip for the client id from
@@ -449,7 +495,7 @@ func (a *storedAddress) reserve(ctx context.Context, cli lease.Client) error {
 		return db.store.Update(ctx, ip, id, false, time.Now().Add(offerTime))
 	}
 
-	return db.store.Create(ctx, ip, id, false, time.Now().Add(offerTime))
+	return db.create(ctx, ip, id, false, time.Now().Add(offerTime))
 }
 
 func (a *storedAddress) leaseTo(ctx context.Context, cli lease.Client, leaseTime time.Duration, renew bool) (time.Duration, error) {
@@ -499,7 +545,7 @@ func (a *storedAddress) leaseTo(ctx context.Context, cli lease.Client, leaseTime
 		// fallthrough
 	}
 
-	if err := db.store.Create(ctx, ip, id, true, time.Now().Add(leaseTime)); err != nil {
+	if err := db.create(ctx, ip, id, true, time.Now().Add(leaseTime)); err != nil {
 		l.Error().Msgf("failed to lease IP %s for client %s: %s", ip.String(), id, err.Error())
 		return 0, err
 	}
@@ -508,14 +554,16 @@ func (a *storedAddress) leaseTo(ctx context.Context, cli lease.Client, leaseTime
 	return leaseTime, nil
 }
 
+// release ends the lease or reservation of cli, which stays on record, as a
+// server should retain the parameters of a client that releases its address,
+// to use them again (RFC 2131, section 4.3.4). Without a client, it removes
+// any entry.
 func (a *storedAddress) release(ctx context.Context, cli *lease.Client) error {
-	// storages only delete the entry of the given client, if any
-	var id lease.ClientID
-	if cli != nil {
-		id = idOf(*cli)
+	if cli == nil {
+		return a.db.store.Delete(ctx, a.ip, "")
 	}
 
-	return a.db.store.Delete(ctx, a.ip, id)
+	return a.db.endEntry(ctx, a.ip, idOf(*cli))
 }
 
 // decline removes the lease or reservation of cli, which fails if it's

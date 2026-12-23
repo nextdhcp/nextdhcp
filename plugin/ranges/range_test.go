@@ -60,8 +60,12 @@ func TestFindUnboundAddrWithoutHardwareAddress(t *testing.T) {
 	for _, requested := range []net.IP{nil, {10, 0, 0, 5}} {
 		db := new(mockdb.MockDatabase)
 		db.On("Reserve", mock.Anything, mock.Anything).Return(lease.ErrNoHardwareAddress)
+		db.On("ClientRecords", mock.Anything).Return(nil, nil)
+		db.On("Leases").Return([]lease.Lease(nil), nil)
+		db.On("ReservedAddresses").Return([]lease.ReservedAddress(nil), nil)
 
-		assert.Nil(t, p.findUnboundAddr(context.Background(), lease.Client{}, requested, db))
+		_, err := p.findUnboundAddr(context.Background(), lease.Client{}, requested, db)
+		assert.ErrorIs(t, err, lease.ErrNoHardwareAddress)
 		db.AssertNumberOfCalls(t, "Reserve", 1)
 	}
 }

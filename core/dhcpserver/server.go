@@ -197,6 +197,14 @@ func (s *Server) buildMiddlewareChain(handlers []plugin.Middleware) {
 			return s.acknowledgeInform(ctx, req, res)
 		}
 
+		if Release(req) && ipSet(req.ClientIPAddr) {
+			return s.release(ctx, req)
+		}
+
+		if Decline(req) && ipSet(req.RequestedIPAddress()) {
+			return s.decline(ctx, req)
+		}
+
 		l.Info().Msgf("%s from %s not handled. dropping", req.MessageType().String(), peer)
 		return ErrNoResponse
 	}
@@ -361,6 +369,10 @@ func (s *Server) serveDHCPv4(c net.PacketConn, payload []byte, addr net.Addr) er
 	if id := msg.ServerIdentifier(); ipSet(id) {
 		if !cfg.identifiedBy(id) {
 			s.logger.Debug().Msgf("ignoring packet with incorrect server ID %q from %s", id, msg.ClientHWAddr)
+			if Request(msg) {
+				cfg.withdrawOffer(context.Background(), msg)
+			}
+
 			return nil
 		}
 	} else if cfg.leftToPeer(msg) {

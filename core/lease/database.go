@@ -72,7 +72,9 @@ type Database interface {
 	// checked and any reservation for the client is removed. If a
 	// client is given, the lease or reservation is only released if
 	// it belongs to that client, so that clients can't release the
-	// addresses of other clients
+	// addresses of other clients. The database may keep the address
+	// on record for that client, as a reservation that expired, until
+	// another client gets it
 	Release(context.Context, net.IP, *Client) error
 
 	// DeleteReservation deletes a IP address reservation
@@ -99,8 +101,8 @@ type StaticReserver interface {
 	// too. Static reservations are kept in memory only, so they must be
 	// made again whenever the database is opened. Release succeeds for
 	// a statically reserved IP address, removing other clients' stored
-	// leases and reservations of it but neither the static reservation
-	// nor its client's. Given a client, Release fails, like for any
+	// leases and reservations of it but not the static reservation, and
+	// its client's lease only if that client is given. Given a client, Release fails, like for any
 	// other address, if the stored lease or reservation belongs to
 	// another client. DeleteReservation fails with
 	// ErrStaticReservation, and ReservedAddresses returns static
@@ -131,10 +133,12 @@ type Decliner interface {
 	// reservation of it, found that another device on the network uses
 	// it. The lease or reservation of cli is removed, as cli gives the
 	// address up. Decline fails if the address isn't leased or reserved
-	// to cli, and with ErrStaticReservation if it's statically reserved
-	// for cli, which only the configuration can change. The static
-	// reservation of another client already keeps an address from other
-	// clients, so Decline only removes the lease or reservation of cli.
+	// to cli. If it's statically reserved for cli, the static reservation
+	// is kept, so cli gets the address again once the time passed, or
+	// once Release is called for the address without a client, as no
+	// device uses it anymore. The static reservation of another client
+	// already keeps an address from other clients, so Decline only
+	// removes the lease or reservation of cli.
 	Decline(ctx context.Context, ip net.IP, cli Client, until time.Time) error
 }
 

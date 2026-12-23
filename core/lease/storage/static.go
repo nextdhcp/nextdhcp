@@ -127,7 +127,8 @@ func (s *staticReservations) list() []lease.ReservedAddress {
 // still use a lease of the address that hasn't expired, from before it was
 // reserved, so the address is only leased to its client once that lease
 // ends: when the other client asks for an address, which it is refused, or
-// when the lease expires.
+// when the lease expires. It isn't leased to its client either for a while
+// after that client declined it, as another device uses it.
 //
 // The client that the address is reserved for is the one with the hardware
 // address of the reservation, whatever client identifier it sends, as the
@@ -178,8 +179,9 @@ func (a *staticAddress) refuseOthers(ctx context.Context, cli lease.Client) erro
 
 // prepare prepares the address for the client it's reserved for, which is cli
 // if cli is set. It fails with lease.ErrAddressReserved while another client
-// has a lease of it that hasn't expired, and removes other leases and
-// reservations of other clients of the address, which they don't use. A lease
+// has a lease of it that hasn't expired, or while the address is declined,
+// and removes other leases and reservations of other clients of the address,
+// which they don't use. A lease
 // that cli has with the client identifier it sends, from before the address
 // was reserved, isn't the one of another client, and is removed too.
 func (a *staticAddress) prepare(ctx context.Context, cli *lease.Client) error {
@@ -203,12 +205,15 @@ func (a *staticAddress) prepare(ctx context.Context, cli *lease.Client) error {
 		return a.db.deleteEntry(ctx, a.r.IP, existing)
 	}
 
-	if leased && time.Now().Before(expiration) {
+	declined := existing == declinedID(a.r.IP)
+	if (leased || declined) && time.Now().Before(expiration) {
 		l.Debug().Msgf("static IP %s of client %s is leased to client %s until %s", a.r.IP, owner, existing, expiration)
 		return lease.ErrAddressReserved
 	}
 
-	l.Warn().Msgf("removing lease or reservation of IP %s for client %s: the IP is statically reserved for client %s", a.r.IP, existing, owner)
+	if !declined {
+		l.Warn().Msgf("removing lease or reservation of IP %s for client %s: the IP is statically reserved for client %s", a.r.IP, existing, owner)
+	}
 
 	return a.db.deleteEntry(ctx, a.r.IP, existing)
 }
@@ -259,11 +264,11 @@ func (a *staticAddress) leaseTo(ctx context.Context, cli lease.Client, leaseTime
 	return stored.leaseTo(ctx, owner, leaseTime, renew)
 }
 
-// release keeps the static reservation and the stored lease or reservation
-// of its client, and removes the lease or reservation of another client,
-// which gives the address up. Given a client, it fails with
-// ErrClientMismatch if the stored lease or reservation belongs to another
-// client.
+// release keeps the static reservation, and ends the stored lease of its
+// client if that is given, or keeps it otherwise. It removes the lease or
+// reservation of another client, which gives the address up. Given a client,
+// it fails with ErrClientMismatch if the stored lease or reservation belongs
+// to another client. Without one, the address isn't declined anymore.
 func (a *staticAddress) release(ctx context.Context, cli *lease.Client) error {
 	existing, _, _, err := a.db.store.FindByIP(ctx, a.r.IP)
 	switch {
@@ -279,7 +284,11 @@ func (a *staticAddress) release(ctx context.Context, cli *lease.Client) error {
 	}
 
 	if existing == owner {
-		return nil
+		if cli == nil {
+			return nil
+		}
+
+		return a.db.endEntry(ctx, a.r.IP, owner)
 	}
 
 	l := dhcpLog.With(ctx, a.db.l)
@@ -292,14 +301,30 @@ func (a *staticAddress) deleteReservation(context.Context, *lease.Client) error 
 	return lease.ErrStaticReservation
 }
 
-// decline fails with lease.ErrStaticReservation for the client the address
-// is reserved for. Another client gives the address up, which the static
-// reservation already keeps from other clients, so only its lease or
-// reservation is removed, which fails if it's another client's.
-func (a *staticAddress) decline(ctx context.Context, cli lease.Client, _ time.Time) error {
-	if a.isOwner(cli) {
-		return lease.ErrStaticReservation
+// decline keeps the address from the client it's reserved for until then, if
+// cli is that client, which found that another device uses the address. The
+// static reservation already keeps it from other clients. Another client only
+// gives the address up, so its lease or reservation is removed. It fails with
+// ErrClientMismatch if another client than cli has a lease of the address.
+func (a *staticAddress) decline(ctx context.Context, cli lease.Client, until time.Time) error {
+	if !a.isOwner(cli) {
+		return a.db.store.Delete(ctx, a.r.IP, idOf(cli))
 	}
 
-	return a.db.store.Delete(ctx, a.r.IP, idOf(cli))
+	existing, _, _, err := a.db.store.FindByIP(ctx, a.r.IP)
+	switch declined := declinedID(a.r.IP); {
+	case IsNotFound(err):
+		// the client was only offered the address, or its lease failed to
+		// be stored
+	case err != nil:
+		return err
+	case existing != a.owner() && existing != idOf(cli) && existing != declined:
+		return ErrClientMismatch
+	default:
+		if err := a.db.deleteEntry(ctx, a.r.IP, existing); err != nil {
+			return err
+		}
+	}
+
+	return a.db.store.Create(ctx, a.r.IP, declinedID(a.r.IP), false, until)
 }

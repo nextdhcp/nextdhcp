@@ -18,9 +18,11 @@ The IP addresses are reserved for their clients in the lease database, so other 
 
 The lease database may hold another client's lease of a static IP address that hasn't expired, for example from *range* before the address was made static, or because the address was assigned to another client in the configuration. Then, when the client the address is assigned to asks for an address, NextDHCP checks whether a device on the subnet still uses the address, by asking for its hardware address with ARP requests. If no device answers within about a second, for example because the client replaced the device that had the address, the other client's lease ends, and the client gets its static address at once. Otherwise, the address isn't given to its client while that lease lasts, so that two clients don't use it at the same time. The lease ends when the other client asks for the address again, for example to renew its lease, which it is refused, or when the lease expires. Until then, the client is served like any other, for example by *range*, which may give it another address, and it moves to its static address when it next renews.
 
+A client that finds that another device on the network already uses its static IP address declines it. NextDHCP then logs a warning, and serves the client like any other, for example by *range*, until no device answers for the address anymore, or for an hour. Give the other device another address.
+
 ARP only reaches devices on the network segment of the interface the subnet is served on. A device that doesn't answer ARP requests, for example while it's asleep, counts as not using the address, so its lease ends too, and it's refused when it next asks for the address.
 
-The static plugin stores the lease of a static IP address each time its client requests it, like other leases. So if the address is removed from the configuration, it stays leased to the client until that lease expires: the client can renew it if it is part of a range, and gets another address otherwise.
+The static plugin stores the lease of a static IP address each time its client requests it, like other leases. So if the address is removed from the configuration, it stays leased to the client until that lease expires or the client releases it: the client can renew it if it is part of a range, and gets another address otherwise.
 
 ## Syntax
 

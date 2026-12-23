@@ -37,10 +37,11 @@ func (s *Plugin) Name() string {
 // ServeDHCP serves a DHCP request and implements plugin.Handler. If the requesting MAC
 // address of the client is configured a static IP lease will be sent. While
 // another client still has a lease of the static IP address, from before it
-// was configured, and a device on the subnet still uses the address, the
-// request is passed on to the next handler, so that the client is served like
-// any other until that lease ends. If no device uses it, the other client's
-// lease is ended, and the client gets its static IP address.
+// was configured, or after the client declined it, and a device on the subnet
+// still uses the address, the request is passed on to the next handler, so
+// that the client is served like any other until then. If no device uses it,
+// the other client's lease is ended, and the client gets its static IP
+// address.
 func (s *Plugin) ServeDHCP(ctx context.Context, req, res *dhcpv4.DHCPv4) error {
 	if dhcpserver.Request(req) && s.refuseStaticOfOther(ctx, req, res) {
 		return nil
@@ -81,7 +82,7 @@ func (s *Plugin) ServeDHCP(ctx context.Context, req, res *dhcpv4.DHCPv4) error {
 		stored, err := s.lease(ctx, static, cli, leaseTime)
 		switch {
 		case errors.Is(err, lease.ErrAddressReserved):
-			l.Info().Msgf("%s: static IP %s is still leased to another client", req.ClientHWAddr, static)
+			l.Info().Msgf("%s: static IP %s is still leased to another client, or used by another device", req.ClientHWAddr, static)
 			return s.Next.ServeDHCP(ctx, req, res)
 		case err != nil:
 			l.Warn().Msgf("%s: failed to store the lease of static IP %s: %s", req.ClientHWAddr, static, err.Error())
@@ -91,7 +92,7 @@ func (s *Plugin) ServeDHCP(ctx context.Context, req, res *dhcpv4.DHCPv4) error {
 
 		res.UpdateOption(dhcpv4.OptMessageType(dhcpv4.MessageTypeAck))
 	} else if s.inUse(ctx, static, cli) {
-		l.Info().Msgf("%s: static IP %s is still leased to another client", req.ClientHWAddr, static)
+		l.Info().Msgf("%s: static IP %s is still leased to another client, or used by another device", req.ClientHWAddr, static)
 		return s.Next.ServeDHCP(ctx, req, res)
 	}
 
@@ -141,8 +142,8 @@ func (s *Plugin) refuseStaticOfOther(ctx context.Context, req, res *dhcpv4.DHCPv
 }
 
 // inUse reports whether the static IP address ip of cli is still leased to
-// another client, which may use it until that lease ends, unless handOver
-// ends that lease. If the database fails to tell, the client gets its
+// another client, which may use it until that lease ends, or was declined by
+// cli, as another device uses it, unless handOver ends that. If the database fails to tell, the client gets its
 // address.
 func (s *Plugin) inUse(ctx context.Context, ip net.IP, cli lease.Client) bool {
 	err := s.Config.Database.Reserve(ctx, ip, cli)
@@ -171,9 +172,10 @@ func (s *Plugin) lease(ctx context.Context, ip net.IP, cli lease.Client, leaseTi
 	return t, err
 }
 
-// handOver ends another client's lease of the static IP address ip of cli,
-// which keeps cli from getting the address, if no device on the subnet uses
-// the address anymore, for example because cli replaced the device that had
+// handOver ends another client's lease of the static IP address ip of cli, or
+// what is left of the time that it isn't leased after cli declined it, which
+// keeps cli from getting the address, if no device on the subnet uses the
+// address anymore, for example because cli replaced the device that had
 // it, and reports whether it did. It keeps the lease if it can't tell
 // whether a device uses the address.
 func (s *Plugin) handOver(ctx context.Context, ip net.IP, cli lease.Client) bool {
@@ -187,20 +189,20 @@ func (s *Plugin) handOver(ctx context.Context, ip net.IP, cli lease.Client) bool
 	used, err := probe(ctx, ip)
 	switch {
 	case err != nil:
-		l.Warn().Msgf("%s: failed to check whether a device uses static IP %s, which is leased to another client: %s", cli.HwAddr, ip, err.Error())
+		l.Warn().Msgf("%s: failed to check whether a device uses static IP %s, which is leased to another client, or was declined: %s", cli.HwAddr, ip, err.Error())
 		return false
 	case used:
 		return false
 	}
 
-	// release the lease without a client, as it belongs to another client
-	// than cli
+	// release the address without a client, as the lease belongs to another
+	// client than cli, and a declined address to none
 	if err := s.Config.Database.Release(ctx, ip, nil); err != nil {
 		l.Warn().Msgf("%s: failed to end another client's lease of static IP %s, which no device uses: %s", cli.HwAddr, ip, err.Error())
 		return false
 	}
 
-	l.Info().Msgf("%s: ended another client's lease of static IP %s, which no device uses", cli.HwAddr, ip)
+	l.Info().Msgf("%s: static IP %s is available again, as no device uses it", cli.HwAddr, ip)
 	return true
 }
 

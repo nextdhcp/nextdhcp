@@ -96,6 +96,17 @@ func (a *excludedAddress) leaseTo(ctx context.Context, cli lease.Client, _ time.
 	return 0, a.refuse(ctx, cli)
 }
 
+// release removes the lease or reservation of cli, or any if cli is nil. It
+// isn't kept on record, as the client can't get the address again.
+func (a *excludedAddress) release(ctx context.Context, cli *lease.Client) error {
+	var id lease.ClientID
+	if cli != nil {
+		id = idOf(*cli)
+	}
+
+	return a.db.store.Delete(ctx, a.ip, id)
+}
+
 // decline removes the lease or reservation of cli, which gives the address
 // up, and fails if it's another client's. The address already isn't leased
 // to other clients.

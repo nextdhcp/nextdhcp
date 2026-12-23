@@ -14,8 +14,11 @@ draft: false
 
 The *range* plugin allows to dynamically lease IP addresses to requesting clients. Each client requesting 
 will be assigned an IP address from one of the configured ranges. If the client has already been assigned
-an address (i.e. in RENEWING state) it will get the very same address assigned. If the `range` plugin is
-not able to find a suitable address the next plugin will be called. Typically, the `range` plugin should
+an address (i.e. in RENEWING state) it will get the very same address assigned, also after its lease expired
+or it released the address, unless another client got the address meanwhile. A new client gets the address it
+asks for, if that is available, or else an address that no client had before, or, if there is none left, the
+one that wasn't leased for the longest time. If the `range` plugin is
+not able to find a suitable address it logs a warning, and the next plugin will be called. Typically, the `range` plugin should
 be one of the last plugins used. This plugin may be specified multiple times per DHCP server block.
 IP addresses that the [*static*](../static) plugin of the server block assigns to clients are never
 leased to other clients. Neither are the address of the server itself and the network and broadcast
