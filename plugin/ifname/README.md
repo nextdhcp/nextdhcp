@@ -17,6 +17,9 @@ By default NextDHCP tries to find the interface that has the IP address of the s
 As this may fail for various reasons the *interface* plugin can be used to tell NextDHCP which interface
 should be used. This plugin/directive should **not** be use more than once.
 
+A server block for a range, like `10.1.0.10 - 10.1.0.20`, serves the subnet of the interface that has the range. If the
+networks of several interfaces have it, that's the one with the smallest network, unless this directive names another one.
+
 ## Syntax
 
 ```

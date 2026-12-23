@@ -2,6 +2,9 @@ package dhcpserver_test
 
 import (
 	"encoding/json"
+	"fmt"
+	"net"
+	"slices"
 	"testing"
 
 	"github.com/caddyserver/caddy/v2"
@@ -154,6 +157,36 @@ database memory
 	assert.Equal(t, "127.0.0.40", rng.Ranges[1].End)
 }
 
+// TestAdaptRangeKeyInterface checks that a server block for a range serves
+// the network of the interface that its interface directive names, and not a
+// network of another interface that has the range too.
+func TestAdaptRangeKeyInterface(t *testing.T) {
+	_, app, err := adapt(t, "127.0.0.10 - 127.0.0.20\ninterface lo\ndatabase memory\n")
+	require.NoError(t, err)
+	require.Len(t, app.Servers, 1)
+	assert.Equal(t, "127.0.0.1/8", app.Servers[0].Subnet)
+	assert.Equal(t, "lo", app.Servers[0].Interface)
+
+	// an address on the network of another interface than lo
+	addrs, err := net.InterfaceAddrs()
+	require.NoError(t, err)
+
+	i := slices.IndexFunc(addrs, func(a net.Addr) bool {
+		ipNet, ok := a.(*net.IPNet)
+		return ok && ipNet.IP.To4() != nil && !ipNet.IP.IsLoopback()
+	})
+	if i < 0 {
+		t.Skip("this host only has a loopback interface")
+	}
+	ip := addrs[i].(*net.IPNet).IP
+
+	_, _, err = adapt(t, fmt.Sprintf("%s - %s\ndatabase memory\n", ip, ip))
+	require.NoError(t, err)
+
+	_, _, err = adapt(t, fmt.Sprintf("%s - %s\ninterface lo\ndatabase memory\n", ip, ip))
+	assert.EqualError(t, err, fmt.Sprintf("interface lo has no network with %s", ip))
+}
+
 func TestAdaptMultipleServerBlocks(t *testing.T) {
 	cfg, app, err := adapt(t, `
 127.0.0.1/8 {
@@ -189,6 +222,8 @@ func TestAdaptErrors(t *testing.T) {
 		"too many keys":           "127.0.0.1/8 127.0.0.2/8 {\n\tlease 1h\n}",
 		"unknown subnet":          "interfaceThatDoesNotExist {\n\tlease 1h\n}",
 		"range end not in subnet": "127.0.0.10 - 10.0.0.1 {\n\tlease 1h\n}",
+		"range start not an IP":   "127.0.0 - 127.0.0.20 {\n\tlease 1h\n}",
+		"range end not an IP":     "127.0.0.10 - 127.0.0 {\n\tlease 1h\n}",
 		"unknown database driver": "127.0.0.1/8 {\n\tdatabase invalid-driver\n}",
 		"syntax error":            "127.0.0.1/8 {\n\tlease 1h\n",
 	}

@@ -108,6 +108,9 @@ func setupServerBlock(index int, sb caddyfile.ServerBlock, cfg *caddy.Config, wa
 	keys := sb.GetKeysText()
 	srv := new(Server)
 
+	// the range of a block like 10.1.0.1 - 10.1.0.100
+	var startIP, endIP net.IP
+
 	switch {
 	case len(keys) == 1:
 		if _, _, err := iface.ByNameOrCIDR(keys[0]); err != nil {
@@ -117,21 +120,10 @@ func setupServerBlock(index int, sb caddyfile.ServerBlock, cfg *caddy.Config, wa
 		srv.Subnet = keys[0]
 
 	case len(keys) == 3 && keys[1] == "-":
-		// 10.1.0.1 - 10.1.0.100
-		startIP := net.ParseIP(keys[0])
-		endIP := net.ParseIP(keys[2])
-
-		ifc, ipNet, err := iface.Contains(startIP)
-		if err != nil {
-			return nil, err
+		startIP, endIP = net.ParseIP(keys[0]), net.ParseIP(keys[2])
+		if startIP == nil || endIP == nil {
+			return nil, fmt.Errorf("invalid range of IP addresses for server block (index = %d): %s - %s", index, keys[0], keys[2])
 		}
-
-		// make sure iface also contains the endIP
-		if !ipNet.Contains(endIP) {
-			return nil, fmt.Errorf("end of range not included in %s on %s", ipNet.String(), ifc.Name)
-		}
-
-		srv.Subnet = ipNet.String()
 
 		// make sure we add the range plugin now
 		// and in front of any other range plugin configuration
@@ -172,7 +164,45 @@ func setupServerBlock(index int, sb caddyfile.ServerBlock, cfg *caddy.Config, wa
 		}
 	}
 
+	// the interface directive, which is set up now, tells which interface
+	// has the subnet of the range
+	if startIP != nil {
+		ipNet, err := rangeSubnet(srv.Interface, startIP, endIP)
+		if err != nil {
+			return nil, err
+		}
+
+		srv.Subnet = ipNet.String()
+	}
+
 	return srv, nil
+}
+
+// rangeSubnet returns the subnet to serve for a server block with the range
+// from start to end: the network that has the range, with the address of
+// this host, of the interface with the given name, or of any interface if
+// name is empty.
+func rangeSubnet(name string, start, end net.IP) (*net.IPNet, error) {
+	var (
+		ipNet *net.IPNet
+		err   error
+	)
+
+	if name != "" {
+		ipNet, err = iface.ContainsOn(name, start)
+	} else {
+		_, ipNet, err = iface.Contains(start)
+	}
+
+	if err != nil {
+		return nil, err
+	}
+
+	if !ipNet.Contains(end) {
+		return nil, fmt.Errorf("end of range %s is not in the network of its start, %s", end, ipNet)
+	}
+
+	return ipNet, nil
 }
 
 // Helper is passed to the setup function of a directive. Its dispenser reads
