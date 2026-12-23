@@ -392,6 +392,11 @@ func (s *Server) serveDHCPv4(c net.PacketConn, payload []byte, addr net.Addr) er
 		return nil
 	}
 
+	if ipSet(msg.GatewayIPAddr) && s.leftToReceiver(cfg, addr) {
+		s.logger.Debug().Msgf("leaving %s of %s to another server on interface %s, which received it too", msg.MessageType(), msg.ClientHWAddr, s.iface.Name)
+		return nil
+	}
+
 	resp, err := dhcpv4.NewReplyFromRequest(msg)
 	if err != nil {
 		return err

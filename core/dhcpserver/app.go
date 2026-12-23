@@ -53,30 +53,10 @@ func (a *App) Failed() <-chan error {
 	return a.failed
 }
 
-// receiver returns the server whose connection receives the messages for s.
-// That's s itself, unless this host isn't on its subnet: then, relay agents
-// send the messages to an address that another server may have too, which
-// passes them on, see Server.serverFor.
-func (a *App) receiver(s *Server) *Server {
-	if !s.relayed {
-		return s
-	}
-
-	for _, relayed := range []bool{false, true} {
-		for _, srv := range a.Servers {
-			if srv.relayed == relayed && srv.IP.Equal(s.IP) {
-				return srv
-			}
-		}
-	}
-
-	return s
-}
-
 // Start starts serving all subnets.
 func (a *App) Start() error {
 	for i, s := range a.Servers {
-		if a.receiver(s) != s {
+		if s.receiver() != s {
 			continue
 		}
 

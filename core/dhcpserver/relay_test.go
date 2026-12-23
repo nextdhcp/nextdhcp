@@ -280,6 +280,67 @@ func TestMissingServerAddress(t *testing.T) {
 	assert.EqualError(t, err, "failed to find interface for subnet 10.88.0.0/24: this host doesn't have the address 10.88.0.1. To serve clients of DHCP relay agents on a subnet that this host isn't on, configure the address of the subnet, 10.88.0.0/24")
 }
 
+// TestRelayedBroadcast checks that a message that a relay agent sends to all
+// hosts, or to an address that no server has, is served once, although all
+// servers on the interface receive it.
+func TestRelayedBroadcast(t *testing.T) {
+	var (
+		client = net.HardwareAddr{0x00, 0xaa, 0xbb, 0xcc, 0xdd, 0x01}
+		first  = net.IP{127, 0, 0, 1}
+		second = net.IP{10, 66, 0, 1}
+		other  = net.IP{10, 77, 0, 1} // of this host, but of no server
+	)
+
+	useHostAddresses(t, first, second, other)
+
+	for _, dst := range []net.IP{net.IPv4bcast, other} {
+		for name, tc := range map[string]struct {
+			giaddr, offered net.IP
+			server          net.IP // whose connection the offer is sent through
+		}{
+			"first server":        {net.IP{127, 0, 0, 9}, net.IP{127, 0, 0, 100}, first},
+			"second server":       {net.IP{10, 66, 0, 9}, net.IP{10, 66, 0, 100}, second},
+			"subnet of no server": {net.IP{10, 88, 0, 9}, net.IP{10, 88, 0, 100}, first},
+		} {
+			t.Run(name+" "+dst.String(), func(t *testing.T) {
+				conns := startServers(t, `
+127.0.0.1/8 {
+	database memory
+	range 127.0.0.100 127.0.0.200
+}
+
+10.66.0.1/24 {
+	interface lo
+	database memory
+	range 10.66.0.100 10.66.0.200
+}
+
+10.88.0.0/24 {
+	interface lo
+	database memory
+	range 10.88.0.100 10.88.0.200
+}
+`)
+				require.Len(t, conns, 2)
+
+				discover, err := dhcpv4.NewDiscovery(client, dhcpv4.WithRelay(tc.giaddr))
+				require.NoError(t, err)
+				addr := frameAddr(client, tc.giaddr, dst)
+
+				for ip, conn := range conns {
+					if ip != tc.server.String() {
+						conn.ignoredAddr(t, discover, addr)
+						continue
+					}
+
+					offer, _ := conn.exchangeAddr(t, discover, addr)
+					assert.Equal(t, tc.offered.String(), offer.YourIPAddr.String())
+				}
+			})
+		}
+	}
+}
+
 // newCaddyContext returns a context to provision modules with, which is
 // canceled when the test ends.
 func newCaddyContext(t *testing.T) caddy.Context {

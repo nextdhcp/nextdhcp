@@ -92,6 +92,50 @@ func (s *Server) accepts(addr net.Addr) bool {
 	return s.hasAddress(dst)
 }
 
+// receiver returns the server whose connection receives the messages for s.
+// That's s itself, unless this host isn't on its subnet: then, relay agents
+// send the messages to an address that another server may have too, which
+// passes them on, see serverFor.
+func (s *Server) receiver() *Server {
+	if !s.relayed {
+		return s
+	}
+
+	for _, relayed := range []bool{false, true} {
+		for _, srv := range s.peers {
+			if srv.relayed == relayed && srv.IP.Equal(s.IP) {
+				return srv
+			}
+		}
+	}
+
+	return s
+}
+
+// leftToReceiver reports whether another server on the interface receives the
+// message of a relay agent that the server received from addr too, and passes
+// it to cfg, the server for its subnet. That's so if the message was sent to
+// all hosts, or to an address of this host that no server has. The client
+// must only be served once, so it's the connection of cfg that counts if it
+// receives the message, or else the one of the first server that does.
+func (s *Server) leftToReceiver(cfg *Server, addr net.Addr) bool {
+	if dst := destination(addr); dst == nil || dst.Equal(s.IP) {
+		return false
+	}
+
+	receives := func(srv *Server) bool {
+		return srv.receiver() == srv && s.onSameInterface(srv) && srv.accepts(addr)
+	}
+
+	if srv := cfg.receiver(); receives(srv) {
+		return srv != s
+	}
+
+	i := slices.IndexFunc(s.peers, receives)
+
+	return i >= 0 && s.peers[i] != s
+}
+
 // serverFor returns the server for the subnet of the client that sent msg,
 // which the server received from addr, or nil if none serves it. The subnet is
 // the one of the relay agent that forwarded msg, or the one of the interface
