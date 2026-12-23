@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"runtime/debug"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -30,36 +31,42 @@ var listenDHCP = func(l zerolog.Logger, ip net.IP, ifc *net.Interface) (net.Pack
 	return socket.ListenDHCP(l, ip, ifc)
 }
 
-// probeAddress reports whether a device on the network of ifc, where the
-// server has the address ip, uses addr. Tests replace it so they don't need
-// raw sockets.
-var probeAddress = func(ctx context.Context, ifc *net.Interface, ip, addr net.IP) (bool, error) {
-	return socket.ProbeARP(ctx, ifc, ip, addr)
-}
-
 // Server serves DHCP clients on one subnet. Each server block of the Dhcpfile
 // is adapted to one Server.
 type Server struct {
 	// Subnet is the subnet to serve, and is required. It is either an IPv4
 	// address in CIDR notation, where the address is the server's own address
 	// on the subnet (for example 192.168.0.1/24), or the name of a network
-	// interface that has exactly one IPv4 address.
+	// interface that has exactly one IPv4 address. If this host isn't on the
+	// subnet, it is the address of the subnet (for example 192.168.0.0/24),
+	// DHCP relay agents on the subnet must forward the messages of clients to
+	// the server, and Interface is required.
 	Subnet string `json:"subnet,omitempty"`
 
 	// Interface is the name of the network interface to serve the subnet on.
-	// It defaults to the interface that has the server's address assigned.
+	// It defaults to the interface that has the server's address assigned. If
+	// this host isn't on the subnet, it is the one that receives the messages
+	// of relay agents, which must send them to its address.
 	Interface string `json:"interface,omitempty"`
 
 	// DatabaseConfig configures the lease database. It defaults to a bolt
-	// database in the file "<server address>.db" in the working directory.
+	// database in the file "<server address>.db" in the working directory, or
+	// in "<network address>-<prefix length>.db", like "10.2.0.0-24.db", if
+	// this host isn't on the subnet.
 	DatabaseConfig *DatabaseConfig `json:"database,omitempty"`
+
+	// DisableProbe turns off the check whether a device on the subnet uses a
+	// new address before a client is offered it, which takes about a second,
+	// see CheckUnused.
+	DisableProbe bool `json:"disable_probe,omitempty"`
 
 	// HandlersRaw is the handler chain, in the order requests are passed
 	// through it. Each handler decides whether to call the next one.
 	HandlersRaw []json.RawMessage `json:"handle,omitempty" caddy:"namespace=dhcp.handlers inline_key=handler"`
 
-	// IP is the server's own address on the subnet. It is set when the server
-	// is provisioned.
+	// IP is the server's own address on the subnet, or the one of the
+	// interface if this host isn't on the subnet. It is set when the server is
+	// provisioned.
 	IP net.IP `json:"-"`
 
 	// Network is the subnet. It is set when the server is provisioned.
@@ -69,12 +76,17 @@ type Server struct {
 	// reservations. It is opened when the server is provisioned.
 	Database lease.Database `json:"-"`
 
-	// ProbeAddress reports whether a device on the subnet uses ip. Plugins
-	// ask it before they give a client an address that, as far as the lease
-	// database knows, another client may still use. It is set when the server
-	// is provisioned, and asks with ARP, see socket.ProbeARP. Plugins assume
-	// that the address is in use if ProbeAddress is nil or fails.
-	ProbeAddress func(ctx context.Context, ip net.IP) (bool, error) `json:"-"`
+	// ProbeAddress reports whether a device on the subnet uses ip, other than
+	// the client cli. Plugins ask it before they give cli an address that, as
+	// far as the lease database knows, another client may still use. It is
+	// set when the server is provisioned, and asks with ARP, see
+	// socket.ProbeARP. It is nil if this host isn't on the subnet, which ARP
+	// doesn't reach then. Plugins assume that the address is in use if
+	// ProbeAddress is nil or fails.
+	ProbeAddress func(ctx context.Context, ip net.IP, cli lease.Client) (bool, error) `json:"-"`
+
+	peers   []*Server // all servers of the app, including this one
+	relayed bool      // whether this host isn't on the subnet
 
 	iface  net.Interface        // the interface the subnet is served on
 	store  storage.LeaseStorage // the storage of the lease database
@@ -101,20 +113,14 @@ func (s *Server) Provision(ctx caddy.Context) error {
 	s.IP = ip
 	s.Network = *ipNet
 
-	if s.Interface != "" {
-		ifc, err := net.InterfaceByName(s.Interface)
-		if err != nil {
-			return fmt.Errorf("failed to find interface with name %s: %s", s.Interface, err.Error())
+	if err := s.findInterface(); err != nil {
+		return fmt.Errorf("failed to find interface for subnet %s: %w", s.Network.String(), err)
+	}
+
+	if !s.relayed {
+		s.ProbeAddress = func(ctx context.Context, ip net.IP, cli lease.Client) (bool, error) {
+			return probeAddress(ctx, &s.iface, s.IP, ip, cli.HwAddr)
 		}
-		s.iface = *ifc
-	}
-
-	if !findInterface(s) {
-		return fmt.Errorf("failed to find interface for subnet %s", s.Network.String())
-	}
-
-	s.ProbeAddress = func(ctx context.Context, ip net.IP) (bool, error) {
-		return probeAddress(ctx, &s.iface, s.IP, ip)
 	}
 
 	if err := s.openDatabase(); err != nil {
@@ -154,18 +160,46 @@ func (s *Server) Cleanup() error {
 	return err
 }
 
-func findInterface(s *Server) bool {
-	if s.iface.Name != "" && len(s.iface.HardwareAddr) > 0 {
-		return true
+// findInterface sets the interface to serve the subnet on: the configured one,
+// or else the one that has the address of the server. If this host isn't on
+// the subnet, it's the configured one that receives the messages of the DHCP
+// relay agents on the subnet, and the server uses its address.
+func (s *Server) findInterface() error {
+	if s.Interface == "" {
+		ifc, err := iface.ByIP(s.IP)
+		if err != nil {
+			return fmt.Errorf("no interface has the address %s. To serve clients of DHCP relay agents on the subnet, configure the interface that receives the messages of the relay agents", s.IP)
+		}
+		s.iface = *ifc
+
+		return nil
 	}
 
-	ifc, err := iface.ByIP(s.IP)
+	ifc, err := net.InterfaceByName(s.Interface)
 	if err != nil {
-		return false
+		return fmt.Errorf("failed to find interface with name %s: %s", s.Interface, err.Error())
+	}
+	s.iface = *ifc
+
+	// the address of the server may also be assigned to the interface later
+	if _, err := iface.ContainsOn(s.Interface, s.IP); err == nil || s.hasAddress(s.IP) {
+		return nil
 	}
 
-	s.iface = *ifc
-	return true
+	// The address of a host is the server's own one. It may only be missing
+	// for now, for example while this host boots, so don't take the subnet
+	// for one that only relay agents reach, whose own clients get no response
+	if !s.IP.Equal(s.Network.IP) {
+		return fmt.Errorf("this host doesn't have the address %s. To serve clients of DHCP relay agents on a subnet that this host isn't on, configure the address of the subnet, %s", s.IP, s.Network.String())
+	}
+
+	ip, err := iface.IPv4(ifc)
+	if err != nil {
+		return fmt.Errorf("this host isn't on the subnet, and relay agents can't reach it: %w", err)
+	}
+	s.IP, s.relayed = ip, true
+
+	return nil
 }
 
 func (s *Server) buildMiddlewareChain(handlers []plugin.Middleware) {
@@ -174,11 +208,11 @@ func (s *Server) buildMiddlewareChain(handlers []plugin.Middleware) {
 		l := log.With(ctx, s.logger)
 
 		// if it's a DHCPREQUEST that we didn't handle yet we will send
-		// DHCPNAK, unless it's from a rebooting client that the server
-		// must not answer
+		// DHCPNAK, unless it's from a client that the server must not
+		// refuse
 		if Request(req) {
-			if unknownReboot(ctx) {
-				return s.ignoreReboot(ctx, req)
+			if isUnknown(ctx) {
+				return s.ignoreUnknown(ctx, req)
 			}
 
 			l.Warn().Msg("unhandled DHCPREQUEST, responding with DHCPNAK")
@@ -191,6 +225,14 @@ func (s *Server) buildMiddlewareChain(handlers []plugin.Middleware) {
 		// read the response on the way back
 		if Inform(req) {
 			return s.acknowledgeInform(ctx, req, res)
+		}
+
+		if Release(req) && ipSet(req.ClientIPAddr) {
+			return s.release(ctx, req)
+		}
+
+		if Decline(req) && ipSet(req.RequestedIPAddress()) {
+			return s.decline(ctx, req)
 		}
 
 		l.Info().Msgf("%s from %s not handled. dropping", req.MessageType().String(), peer)
@@ -320,19 +362,38 @@ func (s *Server) serveAndLogDHCPv4(c net.PacketConn, payload []byte, addr net.Ad
 	}
 }
 
-func (s *Server) findSubnetConfig(gwIP net.IP) *Server {
-	return s
-}
-
 func (s *Server) serveDHCPv4(c net.PacketConn, payload []byte, addr net.Addr) error {
-	msg, err := dhcpv4.FromBytes(payload)
+	if !s.accepts(addr) {
+		s.logger.Debug().Msgf("ignoring a message from %s that is not for this server", addr)
+		return nil
+	}
+
+	msg, err := decode(payload)
 	if err != nil {
 		return err
 	}
 
-	cfg := s.findSubnetConfig(msg.GatewayIPAddr)
+	// messages from clients are BOOTREQUESTs, and those from other servers
+	// to relay agents are BOOTREPLYs (RFC 2131, section 3)
+	if msg.OpCode != dhcpv4.OpcodeBootRequest {
+		s.logger.Debug().Msgf("ignoring a %s from %s", msg.OpCode, addr)
+		return nil
+	}
+
+	cfg := s.serverFor(msg, addr)
 	if cfg == nil {
-		return errors.New("subnet not served")
+		if giaddr := msg.GatewayIPAddr; ipSet(giaddr) {
+			s.logger.Warn().Msgf("ignoring %s of %s: no subnet with the relay agent %s is served", msg.MessageType(), msg.ClientHWAddr, giaddr)
+		} else {
+			s.logger.Debug().Msgf("ignoring %s of %s: the subnet of interface %s isn't served", msg.MessageType(), msg.ClientHWAddr, s.iface.Name)
+		}
+
+		return nil
+	}
+
+	if ipSet(msg.GatewayIPAddr) && s.leftToReceiver(cfg, addr) {
+		s.logger.Debug().Msgf("leaving %s of %s to another server on interface %s, which received it too", msg.MessageType(), msg.ClientHWAddr, s.iface.Name)
+		return nil
 	}
 
 	resp, err := dhcpv4.NewReplyFromRequest(msg)
@@ -340,15 +401,22 @@ func (s *Server) serveDHCPv4(c net.PacketConn, payload []byte, addr net.Addr) er
 		return err
 	}
 
-	resp.ServerIPAddr = cfg.IP
-
 	// If the request message has the server identifier option set we must check
-	// if it matches our server IP and drop the request entirely if not
-	reqID := msg.ServerIdentifier()
-	if reqID != nil && !reqID.IsUnspecified() && reqID.String() != cfg.IP.String() {
-		s.logger.Debug().Msgf("ignoring packet with incorrect server ID %q from %s", reqID, msg.ClientHWAddr)
+	// if it identifies our server and drop the request entirely if not
+	if id := msg.ServerIdentifier(); ipSet(id) {
+		if !cfg.identifiedBy(id) {
+			s.logger.Debug().Msgf("ignoring packet with incorrect server ID %q from %s", id, msg.ClientHWAddr)
+			if Request(msg) {
+				cfg.withdrawOffer(context.Background(), msg)
+			}
+
+			return nil
+		}
+	} else if !ipSet(msg.GatewayIPAddr) && cfg.leftToPeer(msg) {
+		s.logger.Debug().Msgf("leaving %s of %s to the server of its subnet", msg.MessageType(), msg.ClientHWAddr)
 		return nil
 	}
+
 	// make sure to add the server identifier option to all DHCP messages
 	// as per RFC2131
 	resp.UpdateOption(dhcpv4.OptServerIdentifier(cfg.IP))
@@ -372,13 +440,13 @@ func (s *Server) serveDHCPv4(c net.PacketConn, payload []byte, addr net.Addr) er
 	ctx = WithPeer(ctx, addr)
 	ctx = log.AddRequestFields(ctx, msg)
 
-	// Whether the server has a record of a rebooting client is looked up
-	// before the handlers serve its request: a handler that refuses the
-	// request may remove the record, like the lease of an address that
-	// clients don't get anymore
-	silent := cfg.hasNoRecord(ctx, msg)
+	// Whether the server has a record of a rebooting or rebinding client is
+	// looked up before the handlers serve its request: a handler that
+	// refuses the request may remove the record, like the lease of an
+	// address that clients don't get anymore
+	silent := cfg.hasNoRecord(ctx, msg, addr)
 	if silent {
-		ctx = context.WithValue(ctx, unknownRebootKey{}, true)
+		ctx = context.WithValue(ctx, unknownKey{}, true)
 	}
 
 	err = cfg.chain.ServeDHCP(ctx, msg, resp)
@@ -391,58 +459,89 @@ func (s *Server) serveDHCPv4(c net.PacketConn, payload []byte, addr net.Addr) er
 	}
 
 	if Nak(resp) {
-		// a handler refused the request of a rebooting client that the
-		// server must not answer
+		// a handler refused the request of a client that the server must
+		// not refuse
 		if silent {
-			_ = cfg.ignoreReboot(ctx, msg)
+			_ = cfg.ignoreUnknown(ctx, msg)
 			return nil
 		}
 
 		clearNak(msg, resp)
+		cfg.explainNak(msg, resp)
+	} else {
+		setBootServer(resp, cfg.IP)
+
+		if resp.Options.Has(dhcpv4.OptionIPAddressLeaseTime) {
+			setRenewalTimes(resp)
+		}
 	}
+
+	if Ack(resp) {
+		resp.ClientIPAddr = msg.ClientIPAddr
+	}
+
+	setServerOptions(msg, resp, cfg.IP)
 
 	addr = updateConnectionAddresses(ctx, addr, cfg, msg, resp)
 
 	cfg.logger.Debug().Msgf("<- %s to %s (%s)", resp.MessageType(), addr, msg.HostName())
 
-	response := resp.ToBytes()
+	response, omitted := encode(msg, resp, cfg.iface.MTU)
+	if len(omitted) > 0 {
+		l := log.With(ctx, cfg.logger)
+		l.Warn().Msgf("the options %v don't fit into the %s for %s, which accepts messages of %d octets", omitted, resp.MessageType(), msg.ClientHWAddr, maxMessageSize(msg, cfg.iface.MTU))
+	}
+
 	_, err = c.WriteTo(response, addr)
 	return err
 }
 
-// unknownRebootKey is the key of the context value that tells that the
-// request being served is from a rebooting client that the server has no
+// unknownKey is the key of the context value that tells that the request
+// being served is from a rebooting or rebinding client that the server has no
 // record of, see hasNoRecord.
-type unknownRebootKey struct{}
+type unknownKey struct{}
 
-// unknownReboot reports whether the request that is served with ctx is from
-// a rebooting client that the server has no record of, see hasNoRecord.
-func unknownReboot(ctx context.Context) bool {
-	unknown, _ := ctx.Value(unknownRebootKey{}).(bool)
+// isUnknown reports whether the request that is served with ctx is from a
+// client that the server has no record of, see hasNoRecord.
+func isUnknown(ctx context.Context) bool {
+	unknown, _ := ctx.Value(unknownKey{}).(bool)
 	return unknown
 }
 
-// hasNoRecord reports whether req is the DHCPREQUEST of a rebooting client,
-// for an address of the subnet, that the server has no record of. The server
-// must remain silent to such a client, and neither acknowledge nor refuse
-// its request: another DHCP server on the network may have leased it the
-// address (RFC 2131, section 4.3.2).
+// hasNoRecord reports whether req, which the server received from addr, is a
+// DHCPREQUEST for an address of the subnet that the server must not refuse,
+// as it has no record of the client:
+//
+//   - A rebooting client asks all servers whether the address it remembers is
+//     still its own. The server must remain silent if it has no record of the
+//     client: another DHCP server on the network may have leased it the
+//     address (RFC 2131, section 4.3.2).
+//   - A rebinding client asks all servers to extend its lease, as the one that
+//     leased it the address doesn't answer. Servers should not respond with a
+//     DHCPNAK if their information is not guaranteed to be accurate (section
+//     3.2), which it only is here if the server leases the address to another
+//     client. A client that sends the request to this server only, as it
+//     renews its lease, takes it for the one that leased it the address.
 //
 // The server has a record of the client if the lease database has the
 // address for it, has leased it another address until later, or has a static
 // address for it. An address that it only offered to the client, or whose
 // lease expired, doesn't tell which address the client has now, so it's no
-// reason to refuse another one: servers should not respond if their
-// information is not guaranteed to be accurate (RFC 2131, section 3.2).
+// reason to refuse another one.
 //
 // A client that asks for an address of another network is refused whether
 // the server has a record of it or not: it moved to this network.
-func (s *Server) hasNoRecord(ctx context.Context, req *dhcpv4.DHCPv4) bool {
-	if !Rebooting(req) {
+func (s *Server) hasNoRecord(ctx context.Context, req *dhcpv4.DHCPv4, addr net.Addr) bool {
+	var ip net.IP
+	switch {
+	case Rebooting(req):
+		ip = req.RequestedIPAddress()
+	case Extending(req) && (ipSet(req.GatewayIPAddr) || s.isBroadcast(destination(addr))):
+		ip = req.ClientIPAddr
+	default:
 		return false
 	}
 
-	ip := req.RequestedIPAddress()
 	if !s.Network.Contains(ip) {
 		return false
 	}
@@ -453,7 +552,7 @@ func (s *Server) hasNoRecord(ctx context.Context, req *dhcpv4.DHCPv4) bool {
 		return true
 	}
 
-	records, err := finder.ClientRecords(ctx, lease.NewClient(req.ClientHWAddr))
+	records, err := finder.ClientRecords(ctx, lease.ClientOf(req))
 	if err != nil {
 		l := log.With(ctx, s.logger)
 		l.Warn().Msgf("failed to look up the records of the client that asks for IP %s: %s", ip, err.Error())
@@ -468,25 +567,42 @@ func (s *Server) hasNoRecord(ctx context.Context, req *dhcpv4.DHCPv4) bool {
 		}
 	}
 
-	return true
+	return Rebooting(req) || !s.isLeased(ctx, ip)
 }
 
-// ignoreReboot leaves req, the DHCPREQUEST of a rebooting client that the
-// server has no record of, without response, and warns about it, as RFC
+// isLeased reports whether the server has leased or reserved ip to a client
+// until later. It hasn't if it fails to tell.
+func (s *Server) isLeased(ctx context.Context, ip net.IP) bool {
+	leases, err := s.Database.Leases(ctx)
+	if err == nil && slices.ContainsFunc(leases, func(l lease.Lease) bool { return l.Address.Equal(ip) && !l.Expired() }) {
+		return true
+	}
+
+	reserved, err := s.Database.ReservedAddresses(ctx)
+	if err != nil {
+		return false
+	}
+
+	// a static address may also have a reservation that expired, of its
+	// client that released it
+	now := time.Now()
+
+	return slices.ContainsFunc(reserved, func(r lease.ReservedAddress) bool { return r.IP.Equal(ip) && !r.Expired(now) })
+}
+
+// ignoreUnknown leaves req, the DHCPREQUEST of a client that the server has no
+// record of, see hasNoRecord, without response, and warns about it, as RFC
 // 2131, section 4.3.2, suggests. It returns ErrNoResponse.
-func (s *Server) ignoreReboot(ctx context.Context, req *dhcpv4.DHCPv4) error {
+func (s *Server) ignoreUnknown(ctx context.Context, req *dhcpv4.DHCPv4) error {
+	state, ip := "rebooting", req.RequestedIPAddress()
+	if Extending(req) {
+		state, ip = "rebinding", req.ClientIPAddr
+	}
+
 	l := log.With(ctx, s.logger)
-	l.Warn().Msgf("not answering the DHCPREQUEST of rebooting client %s for IP %s: the server has no record of the client, which another DHCP server may have leased the address to", req.ClientHWAddr, req.RequestedIPAddress())
+	l.Warn().Msgf("not answering the DHCPREQUEST of %s client %s for IP %s: the server has no record of the client, which another DHCP server may have leased the address to", state, req.ClientHWAddr, ip)
 
 	return ErrNoResponse
-}
-
-// leaseTimeOptions are the lease time parameters, which a DHCPACK that
-// answers a DHCPINFORM must not have (RFC 2131, section 3.4 and table 3).
-var leaseTimeOptions = []dhcpv4.OptionCode{
-	dhcpv4.OptionIPAddressLeaseTime,
-	dhcpv4.OptionRenewTimeValue,
-	dhcpv4.OptionRebindingTimeValue,
 }
 
 // acknowledgeInform makes res the DHCPACK for req, the DHCPINFORM of a client
@@ -516,9 +632,7 @@ func (s *Server) acknowledgeInform(ctx context.Context, req, res *dhcpv4.DHCPv4)
 		res.Options.Del(code)
 	}
 
-	if req.IsOptionRequested(dhcpv4.OptionSubnetMask) && !res.Options.Has(dhcpv4.OptionSubnetMask) {
-		res.UpdateOption(dhcpv4.OptSubnetMask(s.Network.Mask))
-	}
+	SetSubnetMask(req, res, s.Network.Mask)
 
 	l.Debug().Msgf("acknowledging DHCPINFORM of %s at %s", req.ClientHWAddr, req.ClientIPAddr)
 
@@ -561,73 +675,158 @@ func clearNak(req, resp *dhcpv4.DHCPv4) {
 	}
 }
 
-// updateConnectionAddresses tries to get the correct source and destination connection tuples (IP + MAC)
-// as defined by RCP
+// explainNak adds the reason why the client is refused to resp, the DHCPNAK
+// for req, unless a handler added one (RFC 2131, table 3, and RFC 2132,
+// section 9.9).
+func (s *Server) explainNak(req, resp *dhcpv4.DHCPv4) {
+	if resp.Options.Has(dhcpv4.OptionMessage) {
+		return
+	}
+
+	ip := req.RequestedIPAddress()
+	if !ipSet(ip) {
+		ip = req.ClientIPAddr
+	}
+
+	reason := fmt.Sprintf("address %s is not available", ip)
+	if !s.Network.Contains(ip) {
+		reason = fmt.Sprintf("address %s is not on this network", ip)
+	}
+
+	resp.UpdateOption(dhcpv4.OptMessage(reason))
+}
+
+// setBootServer sets the address of the server that the client boots from in
+// resp, a response to a server with the address ip, unless a handler set it.
+// If resp only has the name of a boot file, that's the server itself. A
+// server may only return its own address if it is prepared to supply the next
+// bootstrap service (RFC 2131, section 2), so a client that boots nothing
+// gets none.
+func setBootServer(resp *dhcpv4.DHCPv4, ip net.IP) {
+	if ipSet(resp.ServerIPAddr) {
+		return
+	}
+
+	if resp.BootFileName != "" || resp.Options.Has(dhcpv4.OptionBootfileName) {
+		resp.ServerIPAddr = ip
+	}
+}
+
+// clientOptions are the options that only clients send (RFC 2131, table 3).
+var clientOptions = []dhcpv4.OptionCode{
+	dhcpv4.OptionRequestedIPAddress,
+	dhcpv4.OptionParameterRequestList,
+	dhcpv4.OptionMaximumDHCPMessageSize,
+}
+
+// setServerOptions sets the options that a server with the address ip must
+// set in each response, whatever the handlers did with them, in resp, the
+// response to req, and removes those that it must not send (RFC 2131, table
+// 3). The client identifier is the one the client sent, if it sent one (RFC
+// 6842, section 3).
+func setServerOptions(req, resp *dhcpv4.DHCPv4, ip net.IP) {
+	for _, code := range clientOptions {
+		resp.Options.Del(code)
+	}
+
+	resp.UpdateOption(dhcpv4.OptServerIdentifier(ip))
+
+	resp.Options.Del(dhcpv4.OptionClientIdentifier)
+	if id := req.Options.Get(dhcpv4.OptionClientIdentifier); id != nil {
+		resp.UpdateOption(dhcpv4.OptClientIdentifier(id))
+	}
+}
+
+// allHosts is the hardware address of all hosts on an Ethernet network.
+var allHosts = net.HardwareAddr{0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
+
+// updateConnectionAddresses returns the address to send resp, the response to
+// req, to. addr is the address that req was received from
 func updateConnectionAddresses(ctx context.Context, addr net.Addr, cfg *Server, req, resp *dhcpv4.DHCPv4) net.Addr {
 	l := log.With(ctx, cfg.logger)
 
-	// From RFC (https://tools.ietf.org/html/rfc2131):
+	// From RFC (https://tools.ietf.org/html/rfc2131), section 4.1:
 	//
-	// (relays not yet supported)
+	// If the 'giaddr' field in a DHCP message from a client is non-zero, the
+	// server sends any return messages to the 'DHCP server' port on the BOOTP
+	// relay agent whose address appears in 'giaddr'.
 	//
-	// [If the 'giaddr' field in a DHCP message from a client is non-zero,
-	// the server sends any return messages to the 'DHCP server' port on the
-	// BOOTP relay agent whose address appears in 'giaddr'.] If the 'giaddr'
-	// field is zero and the 'ciaddr' field is nonzero, then the server
-	// unicasts DHCPOFFER and DHCPACK messages to the address in 'ciaddr'.
-	// If 'giaddr' is zero and 'ciaddr' is zero, and the broadcast bit is
-	// set, then the server broadcasts DHCPOFFER and DHCPACK messages to
-	// 0xffffffff. If the broadcast bit is not set and 'giaddr' is zero and
+	// But section 4.3.5 has it send the DHCPACK for a DHCPINFORM directly to
+	// the client, which has an address
+	if giaddr := req.GatewayIPAddr; ipSet(giaddr) {
+		if Inform(req) {
+			return &net.UDPAddr{IP: req.ClientIPAddr, Port: dhcpv4.ClientPort}
+		}
+
+		l.Debug().Msgf("sending to relay agent %s", giaddr)
+
+		return &net.UDPAddr{IP: giaddr, Port: dhcpv4.ServerPort}
+	}
+
+	a, ok := addr.(*socket.Addr)
+	if !ok {
+		return addr
+	}
+
+	// The response is sent from the address of the server, and from the
+	// hardware address that the request was sent to, if it was sent to the
+	// server only
+	to := &socket.Addr{RawAddr: a.RawAddr, Local: a.Local}
+	if !a.Local.IP.Equal(cfg.IP) {
+		to.Local.IP = cfg.IP
+		to.Local.MAC = cfg.iface.HardwareAddr
+	}
+
+	// If the 'giaddr' field is zero and the 'ciaddr' field is nonzero, then
+	// the server unicasts DHCPOFFER and DHCPACK messages to the address in
+	// 'ciaddr'. If 'giaddr' is zero and 'ciaddr' is zero, and the broadcast
+	// bit is set, then the server broadcasts DHCPOFFER and DHCPACK messages
+	// to 0xffffffff. If the broadcast bit is not set and 'giaddr' is zero and
 	// 'ciaddr' is zero, then the server unicasts DHCPOFFER and DHCPACK
 	// messages to the client's hardware address and 'yiaddr' address.  In
 	// all cases, when 'giaddr' is zero, the server broadcasts any DHCPNAK
 	// messages to 0xffffffff.
-	if a, ok := addr.(*socket.Addr); ok {
-		// if we known our local IP and MAC address we'll use that for sending
-		if a.Local.IP.IsUnspecified() || a.Local.IP.String() == "255.255.255.255" {
-			a.Local.MAC = cfg.iface.HardwareAddr
-			a.Local.IP = cfg.IP
-		}
+	//
+	// [...] the DHCP message SHOULD be sent as an IP broadcast using an IP
+	// broadcast address (preferably 0xffffffff) as the IP destination address
+	// and the link-layer broadcast address as the link-layer destination
+	// address. [...] the message SHOULD be sent as an IP unicast to the IP
+	// address specified in the 'yiaddr' field and the link-layer address
+	// specified in the 'chaddr' field.  If unicasting is not possible, the
+	// message MAY be sent as an IP broadcast
+	switch {
+	case Nak(resp):
+		// Check for DHCPNAK first: it's broadcast whatever ciaddr and the
+		// broadcast bit say. A client that is refused the address it
+		// asked for in INIT-REBOOT or SELECTING state has no address, so
+		// it doesn't accept unicasts to yiaddr, which is zero
+		to.IP, to.MAC = net.IPv4bcast.To4(), allHosts
+		l.Debug().Msg("broadcasting (NAK)")
 
-		if req.GatewayIPAddr == nil || req.GatewayIPAddr.IsUnspecified() {
-			// Check for DHCPNAK first: it's broadcast whatever ciaddr and the
-			// broadcast bit say. A client that is refused the address it
-			// asked for in INIT-REBOOT or SELECTING state has no address, so
-			// it doesn't accept unicasts to yiaddr, which is zero
-			if Nak(resp) {
-				a.RawAddr.IP = net.IP{0xff, 0xff, 0xff, 0xff}
-				l.Debug().Msgf("broadcasting to %s (%s) (NAK)", a.RawAddr.IP, a.RawAddr.MAC)
-				return addr
-			}
+	case ipSet(req.ClientIPAddr):
+		// The client may be behind a router, which its message was sent from
+		to.IP = req.ClientIPAddr
+		l.Debug().Msgf("unicasting to ciaddr %s (%s)", to.IP, to.MAC)
 
-			if req.ClientIPAddr != nil && !req.ClientIPAddr.IsUnspecified() {
-				if Offer(resp) || Ack(resp) {
-					a.RawAddr.IP = req.ClientIPAddr
-					l.Debug().Msgf("unicasting to ciaddr %s (%s)", req.ClientIPAddr, a.RawAddr.MAC)
-					return a
-				}
-			}
+	case req.IsBroadcast():
+		to.IP, to.MAC = net.IPv4bcast.To4(), allHosts
+		l.Debug().Msg("broadcasting (broadcast bit set)")
 
-			if req.ClientIPAddr == nil || req.ClientIPAddr.IsUnspecified() {
-				if req.IsBroadcast() {
-					a.RawAddr.IP = net.IP{0xff, 0xff, 0xff, 0xff}
-					l.Debug().Msgf("broadcasting to %s (%s) (broadcast bit set)", a.RawAddr.IP, a.RawAddr.MAC)
-				} else {
-					a.RawAddr.IP = resp.YourIPAddr
-					l.Debug().Msgf("unicasting to yiaddr %s (%s)", a.RawAddr.IP, a.RawAddr.MAC)
-				}
+	case !isUnicastMAC(req.ClientHWAddr):
+		to.IP, to.MAC = net.IPv4bcast.To4(), allHosts
+		l.Debug().Msgf("broadcasting (can't unicast to hardware address %q)", req.ClientHWAddr)
 
-				return addr
-			}
-
-			l.Debug().Msgf("sending (unmodified) response to %s (%s)", a.RawAddr.IP, a.RawAddr.MAC)
-		} else {
-			l.Warn().Msgf("DHCP relay agents are not yet supported. giaddr=%s", req.GatewayIPAddr)
-			return addr
-		}
+	default:
+		to.IP, to.MAC = resp.YourIPAddr, req.ClientHWAddr
+		l.Debug().Msgf("unicasting to yiaddr %s (%s)", to.IP, to.MAC)
 	}
 
-	return addr
+	return to
+}
+
+// isUnicastMAC reports whether mac is the Ethernet address of a single host.
+func isUnicastMAC(mac net.HardwareAddr) bool {
+	return len(mac) == len(allHosts) && mac[0]&0x01 == 0
 }
 
 // Interface guards

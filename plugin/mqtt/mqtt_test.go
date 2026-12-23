@@ -247,6 +247,45 @@ func TestMqttPublishNoResponse(t *testing.T) {
 	require.NoError(t, m.Cleanup())
 }
 
+// TestMqttPublishYourIP checks that a message can have the address that the
+// client gets, which only the response has, in its topic and its payload, and
+// that a condition can use it.
+func TestMqttPublishYourIP(t *testing.T) {
+	broker := newFakeBroker(t)
+
+	m, err := makeMqttPlugin(t, fmt.Sprintf(`
+	mqtt yourip == '10.0.0.5' {
+		broker %s
+		topic nextdhcp/{yourip}
+		payload "{hwaddr} gets {yourip}"
+	}`, broker.url()))
+	require.NoError(t, err)
+	m.Wrap(test.HandlerFunc(func(_ context.Context, _, res *dhcpv4.DHCPv4) error {
+		res.YourIPAddr = net.IP{10, 0, 0, 5}
+		return nil
+	}))
+
+	req, err := dhcpv4.NewDiscovery(net.HardwareAddr{0x00, 0xaa, 0xbb, 0xcc, 0xdd, 0xee})
+	require.NoError(t, err)
+	res, err := dhcpv4.NewReplyFromRequest(req, dhcpv4.WithMessageType(dhcpv4.MessageTypeOffer))
+	require.NoError(t, err)
+	require.NoError(t, m.ServeDHCP(context.Background(), req, res))
+
+	// the server changes the response while the message is published
+	res.YourIPAddr = net.IPv4zero
+	m.wg.Wait()
+
+	select {
+	case msg := <-broker.published:
+		assert.Equal(t, "nextdhcp/10.0.0.5", msg.topic)
+		assert.Equal(t, "00:aa:bb:cc:dd:ee gets 10.0.0.5", msg.payload)
+	case <-time.After(5 * time.Second):
+		t.Fatal("no message was published")
+	}
+
+	require.NoError(t, m.Cleanup())
+}
+
 // TestMqttNoConnectionAfterCleanup checks that a message that is still being
 // published when the plugin is cleaned up doesn't open a new connection.
 func TestMqttNoConnectionAfterCleanup(t *testing.T) {

@@ -5,6 +5,8 @@ import (
 	"io"
 	"net"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -168,6 +170,75 @@ func TestReserveStaticInvalid(t *testing.T) {
 	assert.Error(t, db.ReserveStatic(ctx, lease.ReservedAddress{Client: client, IP: net.IP{10, 0, 0, 1}, Expires: &expires}))
 }
 
+// TestConcurrentRequests checks that copies of a client's message that are
+// served at the same time, for example as two relay agents forward it, all
+// succeed, and that an IP address is only given to one of several clients.
+func TestConcurrentRequests(t *testing.T) {
+	const requests = 8
+
+	ctx := context.Background()
+
+	// concurrently calls f several times at once, and returns how many of
+	// the calls succeeded
+	concurrently := func(f func(i int) error) int {
+		var (
+			start     = make(chan struct{})
+			wg        sync.WaitGroup
+			succeeded atomic.Int32
+		)
+
+		for i := range requests {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+
+				if f(i) == nil {
+					succeeded.Add(1)
+				}
+			}()
+		}
+
+		close(start)
+		wg.Wait()
+
+		return int(succeeded.Load())
+	}
+
+	client := func(i int) lease.Client {
+		return lease.Client{HwAddr: net.HardwareAddr{0, 0, 0, 0, byte(i >> 8), byte(i)}}
+	}
+
+	forEachDriver(t, func(t *testing.T, store storage.LeaseStorage) {
+		db := storage.NewDatabase(store)
+
+		for round := range 20 {
+			ip := net.IP{10, 0, 0, byte(round)}
+			same := client(1000 + round)
+
+			assert.Equal(t, requests, concurrently(func(int) error {
+				return db.Reserve(ctx, ip, same)
+			}), "reserve")
+			assert.Equal(t, requests, concurrently(func(int) error {
+				_, err := db.Lease(ctx, ip, same, time.Hour, false)
+				return err
+			}), "lease")
+
+			ip = net.IP{10, 0, 1, byte(round)}
+			assert.Equal(t, requests, concurrently(func(int) error {
+				_, err := db.Lease(ctx, ip, client(2000+round), time.Hour, false)
+				return err
+			}), "lease without reservation")
+
+			// different clients that ask for the same address
+			ip = net.IP{10, 0, 2, byte(round)}
+			assert.Equal(t, 1, concurrently(func(i int) error {
+				return db.Reserve(ctx, ip, client(3000+requests*round+i))
+			}), "different clients")
+		}
+	})
+}
+
 // TestReserveExpiredOfOtherClient checks that an IP address whose reservation
 // for another client expired can be reserved again.
 func TestReserveExpiredOfOtherClient(t *testing.T) {
@@ -190,6 +261,35 @@ func TestReserveExpiredOfOtherClient(t *testing.T) {
 		// the reservation of client2 hasn't expired yet
 		assert.ErrorIs(t, db.Reserve(ctx, ip, client1), lease.ErrAddressReserved)
 	})
+}
+
+// TestReserveExpiredOfClient checks that a client reserves an IP address again
+// whose lease or reservation it had expired, so that no other client gets the
+// address before the client requests it.
+func TestReserveExpiredOfClient(t *testing.T) {
+	ctx := context.Background()
+	ip := net.IP{10, 0, 0, 1}
+	client := lease.Client{HwAddr: net.HardwareAddr{0x00, 0x00, 0x00, 0x00, 0x00, 0x01}}
+	other := lease.Client{HwAddr: net.HardwareAddr{0x00, 0x00, 0x00, 0x00, 0x00, 0x02}}
+
+	for name, leased := range map[string]bool{"lease": true, "reservation": false} {
+		t.Run(name, func(t *testing.T) {
+			forEachDriver(t, func(t *testing.T, store storage.LeaseStorage) {
+				require.NoError(t, store.Create(ctx, ip, lease.HardwareAddrID(client.HwAddr), leased, time.Now().Add(-time.Hour)))
+
+				db := storage.NewDatabase(store)
+				require.NoError(t, db.Reserve(ctx, ip, client))
+
+				assert.ErrorIs(t, db.Reserve(ctx, ip, other), lease.ErrAddressReserved)
+				_, err := db.Lease(ctx, ip, other, time.Hour, false)
+				assert.ErrorIs(t, err, lease.ErrAddressReserved)
+
+				leaseTime, err := db.Lease(ctx, ip, client, time.Hour, false)
+				require.NoError(t, err)
+				assert.Equal(t, time.Hour, leaseTime)
+			})
+		})
+	}
 }
 
 // TestLeaseReservedAddress checks that a client that leases the address it
@@ -225,7 +325,8 @@ func TestLeaseAlmostExpired(t *testing.T) {
 	other := lease.Client{HwAddr: net.HardwareAddr{0x00, 0x00, 0x00, 0x00, 0x00, 0x02}}
 
 	forEachDriver(t, func(t *testing.T, store storage.LeaseStorage) {
-		require.NoError(t, store.Create(ctx, net.IP{10, 0, 0, 1}, lease.HardwareAddrID(client.HwAddr), true, time.Now().Add(500*time.Millisecond)))
+		// the next whole second, as storages may only store whole seconds
+		require.NoError(t, store.Create(ctx, net.IP{10, 0, 0, 1}, lease.HardwareAddrID(client.HwAddr), true, time.Now().Truncate(time.Second).Add(time.Second)))
 		require.NoError(t, store.Create(ctx, net.IP{10, 0, 0, 2}, lease.HardwareAddrID(other.HwAddr), true, time.Now().Add(10*time.Minute)))
 
 		db := storage.NewDatabase(store)
@@ -522,18 +623,103 @@ func TestReleaseOfClient(t *testing.T) {
 		assert.Equal(t, lease.HardwareAddrID(client1.HwAddr), owner(leasedIP))
 		assert.Equal(t, lease.HardwareAddrID(client2.HwAddr), owner(reservedIP))
 
-		// their own clients do
+		// their own clients do, so other clients can get them
 		assert.NoError(t, db.Release(ctx, leasedIP, &client1))
 		assert.NoError(t, db.Release(ctx, reservedIP, &client2))
-		assert.Empty(t, owner(leasedIP))
-		assert.Empty(t, owner(reservedIP))
+
+		leases, err := db.Leases(ctx)
+		require.NoError(t, err)
+		assert.Empty(t, leases)
+
+		_, err = db.Lease(ctx, leasedIP, client2, time.Hour, false)
+		require.NoError(t, err)
+		_, err = db.Lease(ctx, reservedIP, client1, time.Hour, false)
+		require.NoError(t, err)
 
 		// and without a client, any lease is released
-		_, err = db.Lease(ctx, leasedIP, client1, time.Hour, false)
-		require.NoError(t, err)
 		assert.NoError(t, db.Release(ctx, leasedIP, nil))
 		assert.Empty(t, owner(leasedIP))
 	})
+}
+
+// TestReleaseKeepsRecord checks that the database keeps a record of the
+// address that a client released, as the server should (RFC 2131, section
+// 4.3.4), so that the client can get the same address again, until another
+// client gets the address or the client gets another one.
+func TestReleaseKeepsRecord(t *testing.T) {
+	ctx := context.Background()
+	client := lease.Client{HwAddr: net.HardwareAddr{0x00, 0x00, 0x00, 0x00, 0x00, 0x01}}
+	other := lease.Client{HwAddr: net.HardwareAddr{0x00, 0x00, 0x00, 0x00, 0x00, 0x02}}
+	ip, otherIP := net.IP{10, 0, 0, 1}, net.IP{10, 0, 0, 2}
+
+	for name, tc := range map[string]struct {
+		get    func(db *storage.Database) error
+		record string // the address on record for the client afterwards
+	}{
+		"nothing":         {func(*storage.Database) error { return nil }, "10.0.0.1"},
+		"reserved again":  {func(db *storage.Database) error { return db.Reserve(ctx, ip, client) }, "10.0.0.1"},
+		"another address": {func(db *storage.Database) error { return db.Reserve(ctx, otherIP, client) }, "10.0.0.2"},
+		"another client":  {func(db *storage.Database) error { return db.Reserve(ctx, ip, other) }, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			forEachDriver(t, func(t *testing.T, store storage.LeaseStorage) {
+				db := storage.NewDatabase(store)
+				_, err := db.Lease(ctx, ip, client, time.Hour, false)
+				require.NoError(t, err)
+				require.NoError(t, db.Release(ctx, ip, &client))
+
+				records, err := db.ClientRecords(ctx, client)
+				require.NoError(t, err)
+				require.Len(t, records, 1)
+				assert.Equal(t, ip.String(), records[0].IP.String())
+				assert.False(t, records[0].Leased)
+				assert.False(t, time.Now().Before(*records[0].Expires), "the address is still reserved")
+
+				require.NoError(t, tc.get(db))
+
+				records, err = db.ClientRecords(ctx, client)
+				require.NoError(t, err)
+				if tc.record == "" {
+					assert.Empty(t, records)
+				} else if assert.Len(t, records, 1) {
+					assert.Equal(t, tc.record, records[0].IP.String())
+				}
+			})
+		})
+	}
+}
+
+// TestExpiredLeaseOfAnotherAddress checks that a client whose lease expired
+// can get another address, instead of being kept from it by the lease.
+func TestExpiredLeaseOfAnotherAddress(t *testing.T) {
+	ctx := context.Background()
+	client := lease.Client{HwAddr: net.HardwareAddr{0x00, 0x00, 0x00, 0x00, 0x00, 0x01}}
+	other := lease.Client{HwAddr: net.HardwareAddr{0x00, 0x00, 0x00, 0x00, 0x00, 0x02}}
+	ip, otherIP := net.IP{10, 0, 0, 1}, net.IP{10, 0, 0, 2}
+
+	for name, get := range map[string]func(db *storage.Database) error{
+		"reserve": func(db *storage.Database) error { return db.Reserve(ctx, otherIP, client) },
+		"lease": func(db *storage.Database) error {
+			_, err := db.Lease(ctx, otherIP, client, time.Hour, false)
+			return err
+		},
+	} {
+		for otherName, expired := range map[string]bool{"free address": false, "address of an expired lease": true} {
+			t.Run(name+"/"+otherName, func(t *testing.T) {
+				forEachDriver(t, func(t *testing.T, store storage.LeaseStorage) {
+					require.NoError(t, store.Create(ctx, ip, lease.HardwareAddrID(client.HwAddr), true, time.Now().Add(-time.Hour)))
+					if expired {
+						require.NoError(t, store.Create(ctx, otherIP, lease.HardwareAddrID(other.HwAddr), true, time.Now().Add(-time.Hour)))
+					}
+
+					db := storage.NewDatabase(store)
+					require.NoError(t, get(db))
+					assert.Equal(t, lease.HardwareAddrID(client.HwAddr), owner(t, store, otherIP))
+					assert.Empty(t, owner(t, store, ip))
+				})
+			})
+		}
+	}
 }
 
 // TestReleaseStaticOfClient checks that releasing a statically reserved IP
@@ -578,14 +764,21 @@ func TestReleaseStaticOfClient(t *testing.T) {
 		assert.Empty(t, owner())
 
 		// once the address is leased to the client it's reserved for, other
-		// clients can't release it, and that client keeps its lease when it
-		// releases the address
+		// clients can't release it, while that client ends its lease, but
+		// not its static reservation
 		_, err := db.Lease(ctx, staticIP, staticClient, time.Hour, true)
 		require.NoError(t, err)
 
 		assert.ErrorIs(t, db.Release(ctx, staticIP, &other), storage.ErrClientMismatch)
 		assert.NoError(t, db.Release(ctx, staticIP, &staticClient))
 		assert.Equal(t, lease.HardwareAddrID(staticClient.HwAddr), owner())
+
+		leases, err := db.Leases(ctx)
+		require.NoError(t, err)
+		assert.Empty(t, leases)
+
+		assert.ErrorIs(t, db.Reserve(ctx, staticIP, other), lease.ErrAddressReserved)
+		assert.NoError(t, db.Reserve(ctx, staticIP, staticClient))
 	})
 }
 
@@ -736,13 +929,14 @@ func TestDeclineExpires(t *testing.T) {
 	})
 }
 
-// TestDeclineStatic checks that the client a static IP address is reserved
-// for can't decline it, and that another client that still has a lease of
-// it declines it without keeping it from the client it's reserved for.
+// TestDeclineStatic checks that another client that still has a lease of a
+// static IP address declines it without keeping it from the client it's
+// reserved for, and that this client doesn't get the address either after it
+// declined it, as another device uses it, until the given time.
 func TestDeclineStatic(t *testing.T) {
 	ctx := context.Background()
 	staticIP := net.IP{10, 0, 0, 1}
-	staticClient := lease.Client{HwAddr: net.HardwareAddr{0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff}}
+	staticClient := lease.Client{HwAddr: net.HardwareAddr{0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff}, ID: "id:01"}
 	other := lease.Client{HwAddr: net.HardwareAddr{0x00, 0x00, 0x00, 0x00, 0x00, 0x01}}
 	third := lease.Client{HwAddr: net.HardwareAddr{0x00, 0x00, 0x00, 0x00, 0x00, 0x02}}
 	until := time.Now().Add(time.Hour)
@@ -754,17 +948,49 @@ func TestDeclineStatic(t *testing.T) {
 		db := storage.NewDatabase(store)
 		require.NoError(t, db.ReserveStatic(ctx, lease.ReservedAddress{Client: staticClient, IP: net.ParseIP("10.0.0.1")}))
 
-		assert.ErrorIs(t, db.Decline(ctx, staticIP, staticClient, until), lease.ErrStaticReservation)
+		// so nobody else has it to decline
+		assert.ErrorIs(t, db.Decline(ctx, staticIP, staticClient, until), storage.ErrClientMismatch)
 		assert.ErrorIs(t, db.Decline(ctx, staticIP, third, until), storage.ErrClientMismatch)
-
-		owner, _, _, err := store.FindByIP(ctx, staticIP)
-		require.NoError(t, err)
-		assert.Equal(t, lease.HardwareAddrID(other.HwAddr), owner)
+		assert.Equal(t, lease.HardwareAddrID(other.HwAddr), owner(t, store, staticIP))
 
 		require.NoError(t, db.Decline(ctx, staticIP, other, until))
+		assert.Empty(t, owner(t, store, staticIP))
+		assert.NoError(t, db.Reserve(ctx, staticIP, staticClient))
 
-		_, _, _, err = store.FindByIP(ctx, staticIP)
-		assert.True(t, storage.IsNotFound(err), "unexpected error %v", err)
+		// the client it's reserved for declines it when it's offered the
+		// address, and when it leased it
+		declined := func() {
+			t.Helper()
+
+			require.NoError(t, db.Decline(ctx, staticIP, staticClient, until))
+
+			// also after NextDHCP restarted
+			db = storage.NewDatabase(store)
+			require.NoError(t, db.ReserveStatic(ctx, lease.ReservedAddress{Client: staticClient, IP: net.ParseIP("10.0.0.1")}))
+			require.NoError(t, db.RemoveStaticConflicts(ctx))
+
+			for _, cli := range []lease.Client{staticClient, other} {
+				assert.ErrorIs(t, db.Reserve(ctx, staticIP, cli), lease.ErrAddressReserved)
+				_, err := db.Lease(ctx, staticIP, cli, time.Hour, true)
+				assert.ErrorIs(t, err, lease.ErrAddressReserved)
+			}
+
+			// the client gets another address meanwhile
+			assert.NoError(t, db.Reserve(ctx, net.IP{10, 0, 0, 2}, staticClient))
+
+			// a server that finds that no device uses the address anymore
+			// releases it
+			require.NoError(t, db.Release(ctx, staticIP, nil))
+			assert.NoError(t, db.Reserve(ctx, staticIP, staticClient))
+		}
+		declined()
+
+		_, err := db.Lease(ctx, staticIP, staticClient, time.Hour, true)
+		require.NoError(t, err)
+		declined()
+
+		// the client gets the address again once the time passed
+		require.NoError(t, db.Decline(ctx, staticIP, staticClient, time.Now().Add(-time.Minute)))
 		assert.NoError(t, db.Reserve(ctx, staticIP, staticClient))
 	})
 }

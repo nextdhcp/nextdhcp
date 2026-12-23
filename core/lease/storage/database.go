@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"sync"
 	"time"
 
 	"github.com/nextdhcp/nextdhcp/core/lease"
@@ -14,6 +15,11 @@ import (
 
 // Database implements lease.Database
 type Database struct {
+	// lock is held while an entry of the storage is looked up and then
+	// changed, so that messages that are served at the same time, like the
+	// copies of one that several relay agents forward, don't interfere
+	lock sync.Mutex
+
 	store    LeaseStorage
 	l        zerolog.Logger
 	static   staticReservations
@@ -22,6 +28,10 @@ type Database struct {
 
 // idOf returns the ID that storages identify cli by.
 func idOf(cli lease.Client) lease.ClientID {
+	if cli.ID != "" {
+		return cli.ID
+	}
+
 	return lease.HardwareAddrID(cli.HwAddr)
 }
 
@@ -132,22 +142,77 @@ func (db *Database) address(ip net.IP) addressHandler {
 	return &storedAddress{db: db, ip: ip}
 }
 
-// identify fails with lease.ErrNoHardwareAddress if cli has no hardware
-// address. Clients are identified by it, so all clients without one would
-// share their leases, and storages don't check whose entry they delete for
-// the empty client ID such a client has.
-func identify(cli *lease.Client) error {
-	if cli != nil && idOf(*cli) == "" {
+// identify fails with lease.ErrNoHardwareAddress if cli has neither an ID nor
+// a hardware address: all such clients would share their leases, and storages
+// don't check whose entry they delete for the empty client ID such a client
+// has. Otherwise, it makes sure that the entry of the client is stored for its
+// ID, see adopt.
+func (db *Database) identify(ctx context.Context, cli *lease.Client) error {
+	if cli == nil {
+		return nil
+	}
+
+	if idOf(*cli) == "" {
 		return lease.ErrNoHardwareAddress
 	}
 
-	return nil
+	return db.adopt(ctx, *cli)
+}
+
+// adopt gives cli, which is identified by the client identifier it sends, the
+// lease or reservation that is stored for its hardware address, if it asks for
+// the address, unless it has one of its own. Such an entry is from a computer
+// with that hardware address that didn't send an identifier, like cli before
+// it was configured to, or from a NextDHCP that identified all clients by
+// their hardware addresses. So the client keeps the address that it uses. If
+// it doesn't ask for the address, the entry may be the one of another client
+// that shares the hardware address, see lease.Client.RequestedIP.
+func (db *Database) adopt(ctx context.Context, cli lease.Client) error {
+	id, hwID := idOf(cli), lease.HardwareAddrID(cli.HwAddr)
+	if hwID == "" || hwID == id {
+		return nil
+	}
+
+	ip, leased, expiration, err := db.store.FindByID(ctx, hwID)
+	switch {
+	case IsNotFound(err):
+		return nil
+	case err != nil:
+		return err
+	case !ip.Equal(cli.RequestedIP):
+		return nil
+	}
+
+	// the lease of a static address is stored for the hardware address
+	if r, ok := db.static.get(ip); ok && lease.HardwareAddrID(r.HwAddr) == hwID {
+		return nil
+	}
+
+	switch _, _, _, err := db.store.FindByID(ctx, id); {
+	case err == nil:
+		return nil
+	case !IsNotFound(err):
+		return err
+	}
+
+	l := dhcpLog.With(ctx, db.l)
+	l.Debug().Msgf("the entry of IP %s for client %s is now the one of client %s", ip, hwID, id)
+
+	// storages can't change the client of an entry
+	if err := db.deleteEntry(ctx, ip, hwID); err != nil {
+		return err
+	}
+
+	return db.store.Create(ctx, ip, id, leased, expiration)
 }
 
 // Reserve implements lease.Database. It fails with
-// lease.ErrNoHardwareAddress for a client without hardware address.
+// lease.ErrNoHardwareAddress for a client without ID and hardware address.
 func (db *Database) Reserve(ctx context.Context, ip net.IP, cli lease.Client) error {
-	if err := identify(&cli); err != nil {
+	db.lock.Lock()
+	defer db.lock.Unlock()
+
+	if err := db.identify(ctx, &cli); err != nil {
 		return err
 	}
 
@@ -155,9 +220,12 @@ func (db *Database) Reserve(ctx context.Context, ip net.IP, cli lease.Client) er
 }
 
 // Lease implements lease.Database. It fails with lease.ErrNoHardwareAddress
-// for a client without hardware address.
+// for a client without ID and hardware address.
 func (db *Database) Lease(ctx context.Context, ip net.IP, cli lease.Client, leaseTime time.Duration, renew bool) (time.Duration, error) {
-	if err := identify(&cli); err != nil {
+	db.lock.Lock()
+	defer db.lock.Unlock()
+
+	if err := db.identify(ctx, &cli); err != nil {
 		return 0, err
 	}
 
@@ -166,19 +234,26 @@ func (db *Database) Lease(ctx context.Context, ip net.IP, cli lease.Client, leas
 
 // Release implements lease.Database. Given a client, it fails with
 // ErrClientMismatch if the lease or reservation belongs to another client,
-// and with lease.ErrNoHardwareAddress if the client has no hardware address.
+// and with lease.ErrNoHardwareAddress if the client has neither an ID nor a
+// hardware address.
 func (db *Database) Release(ctx context.Context, ip net.IP, cli *lease.Client) error {
-	if err := identify(cli); err != nil {
+	db.lock.Lock()
+	defer db.lock.Unlock()
+
+	if err := db.identify(ctx, cli); err != nil {
 		return err
 	}
 
 	return db.address(ip).release(ctx, cli)
 }
 
-// DeleteReservation implements lease.Database. Given a client without
+// DeleteReservation implements lease.Database. Given a client without ID and
 // hardware address, it fails with lease.ErrNoHardwareAddress.
 func (db *Database) DeleteReservation(ctx context.Context, ip net.IP, cli *lease.Client) error {
-	if err := identify(cli); err != nil {
+	db.lock.Lock()
+	defer db.lock.Unlock()
+
+	if err := db.identify(ctx, cli); err != nil {
 		return err
 	}
 
@@ -187,9 +262,12 @@ func (db *Database) DeleteReservation(ctx context.Context, ip net.IP, cli *lease
 
 // Decline implements lease.Decliner. It fails with ErrClientMismatch if the
 // address is leased or reserved to another client, and with
-// lease.ErrNoHardwareAddress for a client without hardware address.
+// lease.ErrNoHardwareAddress for a client without ID and hardware address.
 func (db *Database) Decline(ctx context.Context, ip net.IP, cli lease.Client, until time.Time) error {
-	if err := identify(&cli); err != nil {
+	db.lock.Lock()
+	defer db.lock.Unlock()
+
+	if err := db.identify(ctx, &cli); err != nil {
 		return err
 	}
 
@@ -197,40 +275,51 @@ func (db *Database) Decline(ctx context.Context, ip net.IP, cli lease.Client, un
 }
 
 // ClientRecords implements lease.ClientFinder. The lease or the reservation
-// that is stored for the client comes before its static reservation. The
-// database has no records of a client without hardware address, which it
-// identifies clients by.
+// that is stored for the client comes before its static reservation. If it has
+// none of its own, that's the one that is stored for its hardware address, if
+// the client asks for its address, see adopt, or if it's the static one. The
+// database has no records of a client without ID and hardware address.
 func (db *Database) ClientRecords(ctx context.Context, cli lease.Client) ([]lease.ClientRecord, error) {
-	id := idOf(cli)
-	if id == "" {
-		return nil, nil
-	}
+	db.lock.Lock()
+	defer db.lock.Unlock()
+
+	id, hwID := idOf(cli), lease.HardwareAddrID(cli.HwAddr)
+	static, hasStatic := db.static.forClient(hwID)
 
 	var records []lease.ClientRecord
+	for _, stored := range []lease.ClientID{id, hwID} {
+		if stored == "" || len(records) > 0 {
+			continue
+		}
 
-	ip, leased, expiration, err := db.store.FindByID(ctx, id)
-	switch {
-	case err == nil:
-		records = append(records, lease.ClientRecord{
-			IP:      append(net.IP(nil), ip...),
-			Leased:  leased,
-			Expires: &expiration,
-		})
-	case !IsNotFound(err):
-		return nil, err
+		ip, leased, expiration, err := db.store.FindByID(ctx, stored)
+		switch {
+		case IsNotFound(err):
+			continue
+		case err != nil:
+			return nil, err
+		}
+
+		if stored == id || ip.Equal(cli.RequestedIP) || hasStatic && ip.Equal(static.IP) {
+			records = append(records, lease.ClientRecord{
+				IP:      append(net.IP(nil), ip...),
+				Leased:  leased,
+				Expires: &expiration,
+			})
+		}
 	}
 
-	if r, ok := db.static.forClient(id); ok {
-		records = append(records, lease.ClientRecord{IP: append(net.IP(nil), r.IP...)})
+	if hasStatic {
+		records = append(records, lease.ClientRecord{IP: append(net.IP(nil), static.IP...)})
 	}
 
 	return records, nil
 }
 
 // declinedID returns the client ID of the reservation that keeps the
-// declined IP address ip from being leased. Clients are identified by their
-// hardware address, so no client has it, and storages hold one entry per
-// client ID, so each address has its own.
+// declined IP address ip from being leased. No client has it, as the ID of a
+// client is made of its client identifier or its hardware address, and
+// storages hold one entry per client ID, so each address has its own.
 func declinedID(ip net.IP) lease.ClientID {
 	return lease.ClientID("declined " + ip.String())
 }
@@ -274,11 +363,14 @@ func (db *Database) ReserveStatic(ctx context.Context, r lease.ReservedAddress) 
 
 // RemoveStaticConflicts implements lease.StaticReserver
 func (db *Database) RemoveStaticConflicts(ctx context.Context) error {
+	db.lock.Lock()
+	defer db.lock.Unlock()
+
 	var errs []error
 	for _, r := range db.static.list() {
 		// a lease of another client that hasn't expired may still be in use
 		a := staticAddress{db: db, r: r}
-		if err := a.prepare(ctx); err != nil && !errors.Is(err, lease.ErrAddressReserved) {
+		if err := a.prepare(ctx, nil); err != nil && !errors.Is(err, lease.ErrAddressReserved) {
 			errs = append(errs, err)
 		}
 	}
@@ -286,17 +378,36 @@ func (db *Database) RemoveStaticConflicts(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
+// dropExpired removes the entry that the client id has for another address
+// than ip, if it expired, so that the client can get ip: storages hold one
+// entry per client, and the client doesn't use the other address anymore. It
+// fails with ErrDuplicateClientID if that entry hasn't expired.
+func (db *Database) dropExpired(ctx context.Context, ip net.IP, id lease.ClientID) error {
+	other, _, expiration, err := db.store.FindByID(ctx, id)
+	switch {
+	case IsNotFound(err):
+		return nil
+	case err != nil:
+		return err
+	case other.Equal(ip):
+		return nil
+	case time.Now().Before(expiration):
+		return &ErrDuplicateClientID{ClientID: id, IP: other}
+	}
+
+	l := dhcpLog.With(ctx, db.l)
+	l.Debug().Msgf("removing expired entry of IP %s for client %s, which gets IP %s", other, id, ip)
+
+	return db.deleteEntry(ctx, other, id)
+}
+
 // takeOver removes the expired lease or reservation of ip for the client
 // existing, so that the client id can get the address. Storages can't change
-// the client of an entry, and hold one entry per client, so it keeps the
-// expired entry, and fails with ErrDuplicateClientID, if the client id has an
-// entry for another address.
+// the client of an entry. It keeps the expired entry, and fails with
+// ErrDuplicateClientID, if the client id can't get the address anyway, as it
+// has another one.
 func (db *Database) takeOver(ctx context.Context, ip net.IP, existing, id lease.ClientID) error {
-	clientIP, _, _, err := db.store.FindByID(ctx, id)
-	switch {
-	case err == nil:
-		return &ErrDuplicateClientID{ClientID: id, IP: clientIP}
-	case !IsNotFound(err):
+	if err := db.dropExpired(ctx, ip, id); err != nil {
 		return err
 	}
 
@@ -304,6 +415,33 @@ func (db *Database) takeOver(ctx context.Context, ip net.IP, existing, id lease.
 	l.Debug().Msgf("removing expired entry of IP %s for client %s", ip, existing)
 
 	return db.deleteEntry(ctx, ip, existing)
+}
+
+// create stores an entry of ip for the client id, in place of an expired one
+// that the client has for another address.
+func (db *Database) create(ctx context.Context, ip net.IP, id lease.ClientID, leased bool, expiration time.Time) error {
+	if err := db.dropExpired(ctx, ip, id); err != nil {
+		return err
+	}
+
+	return db.store.Create(ctx, ip, id, leased, expiration)
+}
+
+// endEntry ends the lease or reservation of ip for the client id: it becomes
+// a reservation that expired, so other clients can get the address, but the
+// address stays on record for the client as long as none does. It fails with
+// ErrClientMismatch if the lease or reservation belongs to another client.
+func (db *Database) endEntry(ctx context.Context, ip net.IP, id lease.ClientID) error {
+	existing, _, _, err := db.store.FindByIP(ctx, ip)
+	switch {
+	case err != nil:
+		return err
+	case existing != id:
+		return ErrClientMismatch
+	}
+
+	// storages may round the time up to a whole second
+	return db.store.Update(ctx, ip, id, false, time.Now().Add(-time.Second))
 }
 
 // deleteEntry deletes the lease or reservation of ip for the client id from
@@ -315,6 +453,10 @@ func (db *Database) deleteEntry(ctx context.Context, ip net.IP, id lease.ClientI
 
 	return nil
 }
+
+// offerTime is how long an address is reserved for a client that it was
+// offered to, which is how long the client has to request it.
+const offerTime = time.Minute
 
 // storedAddress handles an IP address whose leases and reservations are only
 // stored.
@@ -348,28 +490,21 @@ func (a *storedAddress) reserve(ctx context.Context, cli lease.Client) error {
 			return err
 		}
 	} else if err == nil {
-		// The IP address is already leased  or reserved for this client. In case
-		// the reservation expired we'll update it's validity
-		//
-		// TODO(ppacher): what to do if it's already leased?
-		//
-		if time.Now().After(expiration) {
-			if !leased {
-				l.Debug().Msgf("updating expired reservation for %s", ip)
-				if err := db.store.Update(ctx, ip, id, false, time.Now().Add(time.Minute)); err != nil {
-					return err
-				}
-			} else {
-				l.Warn().Msgf("Reserving already leased IP address %s for client %s", ip.String(), cli.String())
-			}
-		} else {
+		// The IP address is already leased or reserved for this client
+		if time.Now().Before(expiration) {
 			l.Debug().Msgf("IP %s already reserved for %s", ip.String(), id)
+			return nil
 		}
 
-		return nil
+		// Its lease or reservation expired, so other clients could get the
+		// address. A lease becomes a reservation until the client leases
+		// the address again
+		l.Debug().Msgf("reserving IP %s for client %s again (leased = %v)", ip, id, leased)
+
+		return db.store.Update(ctx, ip, id, false, time.Now().Add(offerTime))
 	}
 
-	return db.store.Create(ctx, ip, id, false, time.Now().Add(time.Minute))
+	return db.create(ctx, ip, id, false, time.Now().Add(offerTime))
 }
 
 func (a *storedAddress) leaseTo(ctx context.Context, cli lease.Client, leaseTime time.Duration, renew bool) (time.Duration, error) {
@@ -419,7 +554,7 @@ func (a *storedAddress) leaseTo(ctx context.Context, cli lease.Client, leaseTime
 		// fallthrough
 	}
 
-	if err := db.store.Create(ctx, ip, id, true, time.Now().Add(leaseTime)); err != nil {
+	if err := db.create(ctx, ip, id, true, time.Now().Add(leaseTime)); err != nil {
 		l.Error().Msgf("failed to lease IP %s for client %s: %s", ip.String(), id, err.Error())
 		return 0, err
 	}
@@ -428,14 +563,16 @@ func (a *storedAddress) leaseTo(ctx context.Context, cli lease.Client, leaseTime
 	return leaseTime, nil
 }
 
+// release ends the lease or reservation of cli, which stays on record, as a
+// server should retain the parameters of a client that releases its address,
+// to use them again (RFC 2131, section 4.3.4). Without a client, it removes
+// any entry.
 func (a *storedAddress) release(ctx context.Context, cli *lease.Client) error {
-	// storages only delete the entry of the given client, if any
-	var id lease.ClientID
-	if cli != nil {
-		id = idOf(*cli)
+	if cli == nil {
+		return a.db.store.Delete(ctx, a.ip, "")
 	}
 
-	return a.db.store.Delete(ctx, a.ip, id)
+	return a.db.endEntry(ctx, a.ip, idOf(*cli))
 }
 
 // decline removes the lease or reservation of cli, which fails if it's

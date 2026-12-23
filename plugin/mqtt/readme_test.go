@@ -3,7 +3,9 @@ package mqtt
 import (
 	"context"
 	"net"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/insomniacslk/dhcp/dhcpv4"
 	"github.com/nextdhcp/nextdhcp/plugin/test"
@@ -11,7 +13,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// TestReadmeExamples checks that the examples of the README work, and that the
+// first one publishes the address of each client that gets one, as the README
+// says, and nothing else.
 func TestReadmeExamples(t *testing.T) {
+	const url = "tcp://localhost:1883"
+
 	examples := test.Examples(t, "README.md")
 	require.Len(t, examples, 2)
 
@@ -20,22 +27,79 @@ func TestReadmeExamples(t *testing.T) {
 		assert.NoError(t, err, example)
 	}
 
-	// the first example builds a JSON payload
-	m, err := makeMqttPlugin(t, examples[0])
-	require.NoError(t, err)
-	require.Len(t, m.configs, 2)
+	example := examples[0]
+	require.Contains(t, example, url)
 
-	req, err := dhcpv4.NewDiscovery(net.HardwareAddr{0x00, 0xaa, 0xbb, 0xcc, 0xdd, 0xee},
-		dhcpv4.WithMessageType(dhcpv4.MessageTypeRequest),
-		dhcpv4.WithClientIP(net.IP{10, 1, 0, 5}),
-	)
-	require.NoError(t, err)
+	mac := net.HardwareAddr{0x00, 0xaa, 0xbb, 0xcc, 0xdd, 0xee}
+	ip := net.IP{10, 0, 0, 5}
 
-	match, err := m.configs[0].Match(context.Background(), req)
-	require.NoError(t, err)
-	assert.True(t, match)
+	for name, tc := range map[string]struct {
+		modifiers []dhcpv4.Modifier
+		response  dhcpv4.MessageType
+		gets      bool // whether the client gets its address
+	}{
+		"new client": {
+			modifiers: []dhcpv4.Modifier{dhcpv4.WithMessageType(dhcpv4.MessageTypeRequest), dhcpv4.WithOption(dhcpv4.OptRequestedIPAddress(ip))},
+			response:  dhcpv4.MessageTypeAck,
+			gets:      true,
+		},
+		"renewal": {
+			modifiers: []dhcpv4.Modifier{dhcpv4.WithMessageType(dhcpv4.MessageTypeRequest), dhcpv4.WithClientIP(ip)},
+			response:  dhcpv4.MessageTypeAck,
+			gets:      true,
+		},
+		"refused renewal": {
+			modifiers: []dhcpv4.Modifier{dhcpv4.WithMessageType(dhcpv4.MessageTypeRequest), dhcpv4.WithClientIP(ip)},
+			response:  dhcpv4.MessageTypeNak,
+		},
+		"offer": {
+			modifiers: []dhcpv4.Modifier{dhcpv4.WithMessageType(dhcpv4.MessageTypeDiscover)},
+			response:  dhcpv4.MessageTypeOffer,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			broker := newFakeBroker(t)
 
-	payload, err := m.configs[1].payload(context.Background(), req, nil)
-	require.NoError(t, err)
-	assert.Equal(t, `{"clientIP": "10.1.0.5"}`, payload)
+			m, err := makeMqttPlugin(t, strings.Replace(example, url, broker.url(), 1))
+			require.NoError(t, err)
+			m.Wrap(test.HandlerFunc(func(_ context.Context, _, res *dhcpv4.DHCPv4) error {
+				res.UpdateOption(dhcpv4.OptMessageType(tc.response))
+				res.YourIPAddr = ip
+				return nil
+			}))
+
+			req, err := dhcpv4.New(append(tc.modifiers, dhcpv4.WithHwAddr(mac))...)
+			require.NoError(t, err)
+			res, err := dhcpv4.NewReplyFromRequest(req)
+			require.NoError(t, err)
+			require.NoError(t, m.ServeDHCP(context.Background(), req, res))
+			m.wg.Wait()
+
+			expected := map[string]string{}
+			if tc.gets {
+				expected = map[string]string{
+					"/dhcp/hwaddr/00:aa:bb:cc:dd:ee": "10.0.0.5",
+					"/dhcp/requested-ip/10.0.0.5":    `{"clientIP": "10.0.0.5"}`,
+				}
+			}
+
+			// the broker has read all messages once it reads that the client
+			// disconnects
+			require.NoError(t, m.Cleanup())
+			if broker.conns.Load() > 0 {
+				select {
+				case <-broker.disconnects:
+				case <-time.After(5 * time.Second):
+					t.Fatal("the client didn't disconnect")
+				}
+			}
+
+			published := map[string]string{}
+			for len(broker.published) > 0 {
+				msg := <-broker.published
+				published[msg.topic] = msg.payload
+			}
+			assert.Equal(t, expected, published)
+		})
+	}
 }

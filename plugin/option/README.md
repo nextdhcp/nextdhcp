@@ -40,15 +40,24 @@ option {
 
 The *option* plugin allows multiple DHCP options to be configured at once by using a `{}` block add adding multiple NAME/VALUE pairs (one per line).
 
+A client gets the options in the order it asks for them. If they don't fit into the size of the messages that it accepts,
+which is 576 bytes unless it says otherwise, the last ones are left out, and NextDHCP logs a warning.
+
 ### Custom Options
 
 Since the list of option names supported by this plugin is limited it is also possible to configure any DHCP option by specifying it the one-byte option code as the name (prefixed with `0x`) and specify the payload as an hex encoded string. For example, the following is equal to `option router 10.1.0.1`:
 
 ```
-option 0x03 0x0100010a
+option 0x03 0x0a010001
 ```
 
 The option code and the required payload encoding can be looked up in the RFC defining the option you want to use.
+
+If an option is configured more than once, by its name or by its code, the last one is used.
+
+Some options can't be configured, as the server sets them itself or as only clients and relay agents send them: the
+requested IP address (50), the option overload (52), the message type (53), the server identifier (54), the parameter
+request list (55), the maximum message size (57), the client identifier (61) and the relay agent information (82).
 
 ## Examples
 
@@ -75,6 +84,8 @@ only one *option* directive
 
 This plugin supports all options that are defined in the option package of NextDHCP so the below list might not be complete.
 Refer to the option package documentation for a list of all options.
+
+Options that expect IP addresses only accept IPv4 addresses.
 
 ### *router*
 
@@ -111,7 +122,8 @@ option broadcast-address 192.168.0.255
 
 ### *netmask*
 
-Configures the netmask of the local network. Expects the mask to be in IP address format.
+Configures the netmask of the local network. Expects the mask to be in IP address format. By default, clients that ask
+for the netmask get the one of the subnet that the server block serves.
 
 ```
 option netmask 255.255.255.0
@@ -143,8 +155,13 @@ option tftp-server-name tftp.nextdhcp.io
 
 ### *tftp-server-addr*
 
-This option sets the TFTP server address (150). Note that [RFC5859](https://tools.ietf.org/html/rfc5859)
-defines this option with a higher priority than the *tftp-server-name* (66) option.
+This option sets the TFTP server address (150). Expects one or more IP addresses. Note that
+[RFC5859](https://tools.ietf.org/html/rfc5859) defines this option with a higher priority than the
+*tftp-server-name* (66) option.
+
+```
+option tftp-server-addr 10.1.0.1 10.1.0.2
+```
 
 ### *filename*
 

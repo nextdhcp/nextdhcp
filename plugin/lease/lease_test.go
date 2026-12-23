@@ -40,8 +40,9 @@ func TestLeaseSetup(t *testing.T) {
 		"lease 1.5d":               36 * time.Hour,
 		"lease 1h\nlease 2h":       2 * time.Hour,
 		"lease 1d12h\nlease 1d13h": 37 * time.Hour,
-		"lease 0s":                 0,
-		"lease 49710d":             49710 * 24 * time.Hour, // still fits into 32 bits of seconds
+		"lease 1s":                 time.Second,
+		"lease 1500ms":             1500 * time.Millisecond, // clients are told 1s
+		"lease 49710d":             49710 * 24 * time.Hour,  // still fits into 32 bits of seconds
 	}
 
 	for input, expected := range durations {
@@ -58,17 +59,22 @@ func TestLeaseSetup(t *testing.T) {
 		// out of the range of the lease time option
 		"lease -1h",
 		"lease 49711d",
+		// clients would be told that their lease has no time, and some
+		// don't use the address then
+		"lease 0s",
+		"lease 500ms",
 	} {
 		_, err := makeLeasePlugin(t, input)
-		assert.Error(t, err, input)
+		assert.ErrorContains(t, err, "Testfile:1", input)
 	}
 }
 
 // TestLeaseValidate checks that JSON configs are checked like Dhcpfile ones.
 func TestLeaseValidate(t *testing.T) {
-	for _, d := range []time.Duration{-time.Hour, 49711 * 24 * time.Hour} {
+	// a config without a lease time has zero
+	for _, d := range []time.Duration{-time.Hour, 0, 500 * time.Millisecond, 49711 * 24 * time.Hour} {
 		_, err := test.Provision(t, &leaseTimePlugin{LeaseTime: caddy.Duration(d)})
-		assert.Error(t, err, d)
+		assert.ErrorContains(t, err, "lease time "+d.String()+" is out of range", d)
 	}
 
 	_, err := test.Provision(t, &leaseTimePlugin{LeaseTime: caddy.Duration(time.Hour)})

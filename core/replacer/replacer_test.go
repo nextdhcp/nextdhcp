@@ -7,6 +7,7 @@ import (
 
 	"github.com/insomniacslk/dhcp/dhcpv4"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func Test_Replacer_Context_Utils(t *testing.T) {
@@ -280,6 +281,57 @@ func Test_Replacer_Replace(t *testing.T) {
 
 	for i, c := range cases {
 		assert.Equal(t, c.E, r.Replace(c.I), "in case %d", i)
+	}
+}
+
+// Test_Replacer_MissingOptions checks that options that a message doesn't
+// have are empty, whatever their type, so that conditions can compare them
+// with an empty string.
+func Test_Replacer_MissingOptions(t *testing.T) {
+	msg, err := dhcpv4.New(dhcpv4.WithMessageType(dhcpv4.MessageTypeDiscover))
+	require.NoError(t, err)
+
+	r := NewReplacer(context.Background(), msg)
+
+	for _, key := range []string{
+		">router",
+		">nameserver",
+		">server-identifier",
+		">requested-ip",
+		">netmask",
+		">hostname",
+		">user-class-information",
+	} {
+		assert.Empty(t, r.Get(key), key)
+	}
+
+	assert.Equal(t, "router is ", r.Replace("router is {>router}"))
+}
+
+// Test_Replacer_WithResponse checks that a replacer for a request and its
+// response has the address that the response gives the client.
+func Test_Replacer_WithResponse(t *testing.T) {
+	req, err := dhcpv4.NewDiscovery(net.HardwareAddr{0xde, 0xad, 0xbe, 0xef, 0x01, 0x02})
+	require.NoError(t, err)
+
+	for mt, expected := range map[dhcpv4.MessageType]string{
+		dhcpv4.MessageTypeOffer: "10.0.0.5",
+		dhcpv4.MessageTypeAck:   "10.0.0.5",
+		// a DHCPNAK gives the client no address, also if a handler set one
+		// before another one refused the request
+		dhcpv4.MessageTypeNak: "0.0.0.0",
+	} {
+		res, err := dhcpv4.NewReplyFromRequest(req, dhcpv4.WithMessageType(mt), dhcpv4.WithYourIP(net.IP{10, 0, 0, 5}))
+		require.NoError(t, err)
+
+		ctx := WithResponse(context.Background(), req, res)
+
+		// the server may still change the response
+		res.YourIPAddr = net.IPv4zero
+
+		r := NewReplacer(ctx, req)
+		assert.Equal(t, expected, r.Get("yourip"), mt)
+		assert.Equal(t, "DISCOVER from de:ad:be:ef:01:02", r.Replace("{msgtype} from {hwaddr}"), mt)
 	}
 }
 

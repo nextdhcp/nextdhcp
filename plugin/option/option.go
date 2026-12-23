@@ -3,6 +3,7 @@ package option
 import (
 	"context"
 	"encoding/hex"
+	"fmt"
 	"strconv"
 	"strings"
 
@@ -19,7 +20,11 @@ type Plugin struct {
 	// An option replaces an earlier option with the same code.
 	OptionsRaw []OptionConfig `json:"options,omitempty"`
 
-	Next    plugin.Handler                           `json:"-"`
+	Next plugin.Handler `json:"-"`
+
+	// Options are the options to set, by their codes. All of them are of
+	// the type dhcpv4.GenericOptionCode, as the same code of another type
+	// would be another key.
 	Options map[dhcpv4.OptionCode]dhcpv4.OptionValue `json:"-"`
 }
 
@@ -40,11 +45,12 @@ func (p *Plugin) Name() string {
 
 // ServeDHCP implements the plugin.Handler interface and will add all configured DHCP options
 // if they are requested, to the responses to DHCPDISCOVER, DHCPREQUEST and DHCPINFORM messages.
+// It always adds the lease time parameters, which servers return without being asked for them.
 // A client that has an address configured by other means asks for them with a DHCPINFORM.
 func (p *Plugin) ServeDHCP(ctx context.Context, req, res *dhcpv4.DHCPv4) error {
 	if dhcpserver.Discover(req) || dhcpserver.Request(req) || dhcpserver.Inform(req) {
 		for code, value := range p.Options {
-			if req.IsOptionRequested(code) {
+			if req.IsOptionRequested(code) || leaseTimeOptions[code.Code()] {
 				// TODO(ppacher): should we only set the option if no plugin above us already
 				// did it?
 				res.UpdateOption(dhcpv4.OptGeneric(code, value.ToBytes()))
@@ -53,6 +59,31 @@ func (p *Plugin) ServeDHCP(ctx context.Context, req, res *dhcpv4.DHCPv4) error {
 	}
 
 	return p.Next.ServeDHCP(ctx, req, res)
+}
+
+// leaseTimeOptions are the codes of the lease time parameters, which clients
+// get with an address whether they ask for them or not (RFC 2131, table 3 and
+// section 4.4.5). The server leaves them out of the response to a DHCPINFORM.
+var leaseTimeOptions = map[uint8]bool{
+	dhcpv4.OptionIPAddressLeaseTime.Code(): true,
+	dhcpv4.OptionRenewTimeValue.Code():     true,
+	dhcpv4.OptionRebindingTimeValue.Code(): true,
+}
+
+// reservedOptions are the codes of the options that can't be configured,
+// with the reason for each: they give a message its structure, or the server
+// sets them itself, or servers must not send them (RFC 2131, table 3).
+var reservedOptions = map[uint8]string{
+	dhcpv4.OptionPad.Code():                    "it only pads messages",
+	dhcpv4.OptionEnd.Code():                    "it ends the options of a message",
+	dhcpv4.OptionOptionOverload.Code():         "the server sets it when it is needed",
+	dhcpv4.OptionDHCPMessageType.Code():        "the server sets the type of its messages",
+	dhcpv4.OptionServerIdentifier.Code():       "it is the address of the server, which clients select the server with",
+	dhcpv4.OptionRequestedIPAddress.Code():     "only clients send it",
+	dhcpv4.OptionParameterRequestList.Code():   "only clients send it",
+	dhcpv4.OptionMaximumDHCPMessageSize.Code(): "only clients send it",
+	dhcpv4.OptionClientIdentifier.Code():       "the server returns the one that the client sent",
+	dhcpv4.OptionRelayAgentInformation.Code():  "the server returns the one that the relay agent sent",
 }
 
 func (p *Plugin) parseOption(name string, values []string) error {
@@ -69,7 +100,11 @@ func (p *Plugin) parseOption(name string, values []string) error {
 		}
 	}
 
-	p.Options[c] = v
+	if reason, ok := reservedOptions[c.Code()]; ok {
+		return fmt.Errorf("option %s can't be configured: %s", name, reason)
+	}
+
+	p.Options[dhcpv4.GenericOptionCode(c.Code())] = v
 
 	return nil
 }

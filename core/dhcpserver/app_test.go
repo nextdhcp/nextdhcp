@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -15,16 +16,18 @@ import (
 	"github.com/insomniacslk/dhcp/dhcpv4"
 	"github.com/nextdhcp/nextdhcp/core/dhcpserver"
 	"github.com/nextdhcp/nextdhcp/core/lease"
+	"github.com/nextdhcp/nextdhcp/core/socket"
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-// TestMain makes the servers of all tests find that a device uses each
-// address they ask about, unless a test makes them ask a prober of its own,
-// so that no test sends ARP requests.
+// TestMain makes the servers of all tests find that no device uses the
+// addresses they ask about, unless a test makes them ask a prober of its own,
+// so that no test sends ARP or ICMP requests.
 func TestMain(m *testing.M) {
-	restore := dhcpserver.SetProbeAddress((&prober{used: true}).probe)
+	p := new(prober)
+	restore := dhcpserver.SetProbeAddress(p.probe, p.ping)
 	code := m.Run()
 	restore()
 
@@ -33,24 +36,38 @@ func TestMain(m *testing.M) {
 
 // prober tells servers whether a device uses the addresses they ask about.
 type prober struct {
-	used bool  // whether a device uses each address
-	err  error // the error to fail with instead
+	used []string      // the addresses that a device uses
+	err  error         // the error to fail with instead
+	wait chan struct{} // answers wait until it's closed, unless it's nil
 
 	mu    sync.Mutex
-	asked []string // the addresses asked about, by the server's address
+	asked []string // see questions
 }
 
-func (p *prober) probe(_ context.Context, _ *net.Interface, ip, addr net.IP) (bool, error) {
+func (p *prober) probe(_ context.Context, _ *net.Interface, ip, addr net.IP, client net.HardwareAddr) (bool, error) {
+	return p.answer(fmt.Sprintf("%s by %s for %s", addr, ip, client), addr)
+}
+
+func (p *prober) ping(_ context.Context, addr net.IP) (bool, error) {
+	return p.answer(fmt.Sprintf("%s by ping", addr), addr)
+}
+
+func (p *prober) answer(question string, addr net.IP) (bool, error) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
+	p.asked = append(p.asked, question)
+	used, err, wait := slices.Contains(p.used, addr.String()), p.err, p.wait
+	p.mu.Unlock()
 
-	p.asked = append(p.asked, fmt.Sprintf("%s by %s", addr, ip))
+	if wait != nil {
+		<-wait
+	}
 
-	return p.used, p.err
+	return used, err
 }
 
-// questions returns the addresses p was asked about, by the server's
-// address.
+// questions returns the addresses p was asked about, with the address of the
+// server and the hardware address of the client whose answers don't count, or
+// that they were pinged.
 func (p *prober) questions() []string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -63,7 +80,7 @@ func (p *prober) questions() []string {
 func useProber(t *testing.T, p *prober) {
 	t.Helper()
 
-	t.Cleanup(dhcpserver.SetProbeAddress(p.probe))
+	t.Cleanup(dhcpserver.SetProbeAddress(p.probe, p.ping))
 }
 
 type packet struct {
@@ -133,22 +150,41 @@ func (c *fakeConn) SetWriteDeadline(t time.Time) error { return nil }
 func (c *fakeConn) exchange(t *testing.T, req *dhcpv4.DHCPv4) *dhcpv4.DHCPv4 {
 	t.Helper()
 
-	client := &net.UDPAddr{IP: net.IPv4zero, Port: dhcpv4.ClientPort}
+	resp, _ := c.exchangeAddr(t, req, &net.UDPAddr{IP: net.IPv4zero, Port: dhcpv4.ClientPort})
 
-	select {
-	case c.requests <- packet{payload: req.ToBytes(), addr: client}:
-	case <-time.After(5 * time.Second):
-		t.Fatal("server didn't read the request")
-	}
+	return resp
+}
+
+// exchangeAddr is like exchange, but the server receives req with the
+// address addr, and it also returns the address the response is sent to.
+func (c *fakeConn) exchangeAddr(t *testing.T, req *dhcpv4.DHCPv4, addr net.Addr) (*dhcpv4.DHCPv4, net.Addr) {
+	t.Helper()
+
+	c.sendAddr(t, req, addr)
 
 	select {
 	case p := <-c.responses:
 		resp, err := dhcpv4.FromBytes(p.payload)
 		require.NoError(t, err)
-		return resp
+		return resp, p.addr
 	case <-time.After(5 * time.Second):
 		t.Fatal("server didn't respond")
-		return nil
+		return nil, nil
+	}
+}
+
+// frameAddr returns the address that a connection of a server reports for a
+// message of client, which it sent from src to dst.
+func frameAddr(client net.HardwareAddr, src, dst net.IP) *socket.Addr {
+	// the hardware address of this host, or of all hosts
+	mac := net.HardwareAddr{0x02, 0x00, 0x00, 0x00, 0x00, 0x01}
+	if dst.Equal(net.IPv4bcast) {
+		mac = net.HardwareAddr{0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
+	}
+
+	return &socket.Addr{
+		RawAddr: socket.RawAddr{MAC: client, IP: src.To4(), Port: dhcpv4.ClientPort},
+		Local:   socket.RawAddr{MAC: mac, IP: dst.To4(), Port: dhcpv4.ServerPort},
 	}
 }
 
@@ -248,7 +284,15 @@ func selectRequest(t *testing.T, client net.HardwareAddr, ip net.IP) *dhcpv4.DHC
 func (c *fakeConn) ignored(t *testing.T, req *dhcpv4.DHCPv4) {
 	t.Helper()
 
-	c.send(t, req, net.IPv4zero)
+	c.ignoredAddr(t, req, &net.UDPAddr{IP: net.IPv4zero, Port: dhcpv4.ClientPort})
+}
+
+// ignoredAddr is like ignored, but the server receives req with the address
+// addr.
+func (c *fakeConn) ignoredAddr(t *testing.T, req *dhcpv4.DHCPv4, addr net.Addr) {
+	t.Helper()
+
+	c.sendAddr(t, req, addr)
 
 	// The server serves each request it read on its own. It read req once
 	// it reads again, which a timeout ends, so wait until it served req
@@ -386,6 +430,30 @@ func startAppWithConn(t *testing.T, dhcpfile string, conn *fakeConn) *dhcpserver
 	return app
 }
 
+// startServers provisions and starts an app adapted from dhcpfile, and returns
+// the connections that its servers serve, by the addresses of the servers.
+// The app is stopped and cleaned up when the test ends.
+func startServers(t *testing.T, dhcpfile string) map[string]*fakeConn {
+	t.Helper()
+
+	conns := make(map[string]*fakeConn)
+	app := provisionApp(t, dhcpfile, func(_ zerolog.Logger, ip net.IP, _ *net.Interface) (net.PacketConn, error) {
+		conns[ip.String()] = newFakeConn()
+		return conns[ip.String()], nil
+	})
+
+	require.NoError(t, app.Start())
+	t.Cleanup(func() { assert.NoError(t, app.Stop()) })
+
+	for _, srv := range app.Servers {
+		if conn, ok := conns[srv.IP.String()]; ok && conn.served == nil {
+			conn.served = srv.WaitServed
+		}
+	}
+
+	return conns
+}
+
 // TestStaticAddressReserved checks that an address the static plugin assigns
 // to a client is not leased to other clients, even if it's part of a range.
 func TestStaticAddressReserved(t *testing.T) {
@@ -474,6 +542,7 @@ func TestStaticAddressReserved(t *testing.T) {
 			conn.leaseAddress(t, otherClient, "127.0.0.10")
 		}))
 
+		useProber(t, &prober{used: []string{"127.0.0.10"}})
 		conn := startApp(t, fmt.Sprintf(dhcpfile, database, static))
 
 		// the other client may use the address until its lease ends, so the
@@ -607,6 +676,9 @@ func TestStaticAddressReassigned(t *testing.T) {
 	client1 := net.HardwareAddr{0x00, 0xaa, 0xbb, 0xcc, 0xdd, 0x01}
 	client2 := net.HardwareAddr{0x00, 0xaa, 0xbb, 0xcc, 0xdd, 0x02}
 
+	// the clients that had the addresses still use them
+	useProber(t, &prober{used: []string{"127.0.0.50", "127.0.0.51"}})
+
 	t.Run("to another client", func(t *testing.T) {
 		database := "bolt " + filepath.Join(t.TempDir(), "leases.db")
 
@@ -688,12 +760,15 @@ func TestStaticAddressHandedOver(t *testing.T) {
 					conn.leaseAddress(t, oldClient, "127.0.0.10")
 				}))
 
-				p := &prober{used: probe.used, err: probe.err}
+				p := &prober{err: probe.err}
+				if probe.used {
+					p.used = []string{"127.0.0.10"}
+				}
 				useProber(t, p)
 				conn := startApp(t, fmt.Sprintf(dhcpfile, database, server.after))
 
 				res := conn.request(t, newClient, static)
-				assert.Equal(t, []string{"127.0.0.10 by 127.0.0.1"}, p.questions())
+				assert.Equal(t, []string{"127.0.0.10 by 127.0.0.1 for 00:aa:bb:cc:dd:02"}, p.questions())
 				if probe.handedOver {
 					assert.Equal(t, dhcpv4.MessageTypeAck, res.MessageType())
 					assert.Equal(t, "127.0.0.10", res.YourIPAddr.String())
@@ -726,7 +801,7 @@ func TestStaticAddressHandedOver(t *testing.T) {
 		conn := startApp(t, fmt.Sprintf(dhcpfile, database, servers[1].after))
 
 		conn.leaseAddress(t, newClient, "127.0.0.10")
-		assert.Equal(t, []string{"127.0.0.10 by 127.0.0.1"}, p.questions())
+		assert.Equal(t, []string{"127.0.0.10 by 127.0.0.1 for 00:aa:bb:cc:dd:02"}, p.questions())
 
 		// the old client gets another address
 		assert.Equal(t, dhcpv4.MessageTypeNak, conn.renew(t, oldClient, static).MessageType())
@@ -748,7 +823,7 @@ func TestStaticAddressHandedOver(t *testing.T) {
 
 		// the new client is moved to its static address
 		assert.Equal(t, dhcpv4.MessageTypeNak, conn.renew(t, newClient, net.IP{127, 0, 0, 11}).MessageType())
-		assert.Equal(t, []string{"127.0.0.10 by 127.0.0.1"}, p.questions())
+		assert.Equal(t, []string{"127.0.0.10 by 127.0.0.1 for 00:aa:bb:cc:dd:02"}, p.questions())
 		conn.leaseAddress(t, newClient, "127.0.0.10")
 
 		// and the address it had is free again
@@ -780,13 +855,49 @@ func TestLeaseTimeOfKeptLease(t *testing.T) {
 	assert.Greater(t, ack.IPAddressLeaseTime(0), 59*time.Minute)
 }
 
+// TestOfferExpiredLease checks that a client that is offered the address of
+// its lease that expired can request it: the server should not offer the
+// address to another client before (RFC 2131, section 4.3.1).
+func TestOfferExpiredLease(t *testing.T) {
+	conn := newFakeConn()
+	app := startAppWithConn(t, servingDhcpfile, conn)
+
+	client := net.HardwareAddr{0x00, 0xaa, 0xbb, 0xcc, 0xdd, 0x01}
+	other := net.HardwareAddr{0x00, 0xaa, 0xbb, 0xcc, 0xdd, 0x02}
+	ip := net.IP{127, 0, 0, 100}
+
+	_, err := app.Servers[0].Database.Lease(context.Background(), ip, lease.NewClient(client), -time.Hour, true)
+	require.NoError(t, err)
+
+	discover, err := dhcpv4.NewDiscovery(client)
+	require.NoError(t, err)
+	offer := conn.exchange(t, discover)
+	assert.Equal(t, ip.String(), offer.YourIPAddr.String())
+
+	// another client gets another address
+	conn.leaseAddress(t, other, "127.0.0.101")
+
+	request, err := dhcpv4.NewRequestFromOffer(offer)
+	require.NoError(t, err)
+	ack := conn.exchange(t, request)
+	assert.Equal(t, dhcpv4.MessageTypeAck, ack.MessageType())
+	assert.Equal(t, ip.String(), ack.YourIPAddr.String())
+}
+
 // send sends msg to the server, from the address from, without waiting for
 // a response.
 func (c *fakeConn) send(t *testing.T, msg *dhcpv4.DHCPv4, from net.IP) {
 	t.Helper()
 
+	c.sendAddr(t, msg, &net.UDPAddr{IP: from, Port: dhcpv4.ClientPort})
+}
+
+// sendAddr is like send, but the server receives msg with the address addr.
+func (c *fakeConn) sendAddr(t *testing.T, msg *dhcpv4.DHCPv4, addr net.Addr) {
+	t.Helper()
+
 	select {
-	case c.requests <- packet{payload: msg.ToBytes(), addr: &net.UDPAddr{IP: from, Port: dhcpv4.ClientPort}}:
+	case c.requests <- packet{payload: msg.ToBytes(), addr: addr}:
 	case <-time.After(5 * time.Second):
 		t.Fatal("server didn't read the request")
 	}

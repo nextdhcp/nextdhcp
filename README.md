@@ -63,6 +63,19 @@ Or, if you need to serve multiple subnets or multiple network interfaces you can
 }
 ```
 
+NextDHCP also serves subnets that its host isn't on, if DHCP relay agents on them, like their routers, forward the messages of clients to it. Name the interface that the relay agents' messages arrive on:
+
+```
+10.2.0.0/24 {
+    interface eth0
+    lease 1h
+    range 10.2.0.100 10.2.0.200
+    option router 10.2.0.1
+}
+```
+
+The relay agents must send the messages to the IP address of that interface. Clients get an address of the server block whose subnet the address of their relay agent is on, and NextDHCP ignores relay agents on other subnets.
+
 Place your configuration into a file called `Dhcpfile` and start NextDHCP as root:
 
 ```sh
@@ -83,9 +96,10 @@ NextDHCP then stops serving and starts again with the new configuration, so the 
 - [**database**](./plugin/database) - the lease database to use. Defaults to the builtin [bbolt](https://github.com/etcd-io/bbolt)
 - [**ifname**](./plugin/ifname) - sets the network interface a given subnet should be served on
 - [**lease**](./plugin/lease) - configures the lease time
-- [**nextserver**](./plugin/nextserver) - advertise a TFTP boot server
-- [**bootfile**](./plugin/bootfile) - set the boot file for network-booting (PXE) clients, separately for BIOS and UEFI
+- [**nextserver**](./plugin/nextserver) - advertise a TFTP boot server. Without it, clients that get the name of a boot file are told to boot from NextDHCP's own host
+- [**bootfile**](./plugin/bootfile) - set the boot file for network-booting (PXE) clients, separately for BIOS, UEFI and UEFI on ARM64
 - [**option**](./plugin/option) - configure any DHCP options
+- [**probe**](./plugin/probe) - turn off the check whether a device already uses a new IP address
 - [**ranges**](./plugin/ranges) - lease IP addresses from pre-defined IP ranges
 - [**servername**](./plugin/servername) - sets the server hostname on DHCP messages
 - [**static**](./plugin/static) - lease static IP addresses to clients based on their MAC address

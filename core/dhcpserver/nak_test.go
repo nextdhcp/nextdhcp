@@ -75,7 +75,11 @@ func TestNak(t *testing.T) {
 		dhcpv4.OptionDHCPMessageType.Code(),
 		dhcpv4.OptionServerIdentifier.Code(),
 		dhcpv4.OptionClientIdentifier.Code(),
+		dhcpv4.OptionMessage.Code(),
 	}, options)
+
+	// it says why the client is refused (RFC 2132, section 9.9)
+	assert.Equal(t, "address 127.0.0.77 is not available", nak.Message())
 
 	assert.Equal(t, "127.0.0.1", nak.ServerIdentifier().String())
 	assert.Equal(t, clientID, nak.Options.Get(dhcpv4.OptionClientIdentifier))
@@ -102,5 +106,10 @@ func TestNak(t *testing.T) {
 	assert.True(t, nak.IsBroadcast())
 	assert.Equal(t, "127.0.1.1", nak.GatewayIPAddr.String())
 	assert.Equal(t, relayed.Options.Get(dhcpv4.OptionRelayAgentInformation), nak.Options.Get(dhcpv4.OptionRelayAgentInformation))
-	assert.Len(t, nak.Options, 3)
+	assert.Len(t, nak.Options, 4)
+
+	// a client that moved here from another network
+	nak = conn.exchange(t, rebootRequest(t, client, net.IP{10, 0, 0, 5}))
+	require.Equal(t, dhcpv4.MessageTypeNak, nak.MessageType())
+	assert.Equal(t, "address 10.0.0.5 is not on this network", nak.Message())
 }

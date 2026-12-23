@@ -45,26 +45,27 @@ will be published for each DHCP message.
 
 ## Examples
 
-This example will publish two notifications for each client that requests a new IP address to different topics:
+This example will publish two notifications to different topics for each client that gets an IP address or renews its
+lease. A client that is refused gets none, so `yourip` is `0.0.0.0`:
 
 ```
-mqtt msgtype == 'REQUEST' && clientip != '' {
+mqtt msgtype == 'REQUEST' && yourip != '0.0.0.0' {
     name default
     broker tcp://localhost:1883
     user mqtt-user-name
     password very-secure-password
     
     topic /dhcp/hwaddr/{hwaddr}
-    payload {clientip}
+    payload {yourip}
 }
 
 # The following block uses escaping to construct a JSON message
 # and uses the same connection information from above
-mqtt msgtype == 'REQUEST' {
+mqtt msgtype == 'REQUEST' && yourip != '0.0.0.0' {
     use default
 
-    topic /dhcp/requested-ip/{clientip}
-    payload "\{\"clientIP\": \"{clientip}\"\}"
+    topic /dhcp/requested-ip/{yourip}
+    payload "\{\"clientIP\": \"{yourip}\"\}"
 }
 ```
 

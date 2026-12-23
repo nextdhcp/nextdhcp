@@ -29,7 +29,9 @@ func NewFromReader(input io.Reader) (*Runner, error) {
 	r := &Runner{
 		plugins: &PluginManager{},
 		subnets: &SubnetManager{},
-		options: NewOptionModule(optionNames, optionTypes),
+		// the module adds the options that input declares to its maps, so
+		// each runner needs its own
+		options: NewOptionModule(GetBuiltinOptionNames(), GetBuiltinOptionTypes()),
 	}
 
 	opts := &eventloop.Options{

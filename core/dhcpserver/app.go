@@ -35,6 +35,7 @@ func (a *App) Provision(ctx caddy.Context) error {
 
 	for _, s := range a.Servers {
 		s.failed = a.failed
+		s.peers = a.Servers
 
 		if err := s.Provision(ctx); err != nil {
 			return err
@@ -55,6 +56,10 @@ func (a *App) Failed() <-chan error {
 // Start starts serving all subnets.
 func (a *App) Start() error {
 	for i, s := range a.Servers {
+		if s.receiver() != s {
+			continue
+		}
+
 		if err := s.start(); err != nil {
 			// Caddy doesn't stop an app that failed to start
 			for _, started := range a.Servers[:i] {

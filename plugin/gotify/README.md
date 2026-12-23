@@ -40,12 +40,13 @@ A **TITLE** or **MESSAGE** that contains spaces must be enclosed in double quote
 
 ## Examples
 
-This example will send a notification for each client that requests a new IP address:
+This example will send a notification for each client that gets an IP address or renews its lease. A client that is
+refused gets none, so `yourip` is `0.0.0.0`:
 
 ```
-gotify msgtype == 'REQUEST' && clientip != '' {
+gotify msgtype == 'REQUEST' && yourip != '0.0.0.0' {
     server https://gotify.example.com Adk57Vkdh487
     title "{msgtype} by {hostname}"
-    message "Client {hwaddr}"
+    message "Client {hwaddr} has {yourip}"
 }
 ```
