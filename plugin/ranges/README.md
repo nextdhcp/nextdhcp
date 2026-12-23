@@ -49,6 +49,10 @@ If the DHCP server of a client doesn't answer when the client renews its lease, 
 extend it. NextDHCP extends the lease if the address is one of the ranges and free, but it doesn't refuse an
 address that it doesn't lease itself, as another DHCP server may have leased it to the client.
 
+Before NextDHCP offers a client an address that it didn't have before, it checks whether another device on the
+network uses the address, and offers another one if so. This takes about a second, and the [*probe*](../probe)
+directive turns it off.
+
 A client releases its address with a DHCPRELEASE message. A client that finds that another device on
 the network already uses the address it was given declines it with a DHCPDECLINE message. The address is
 then not leased to any client for an hour, and NextDHCP logs a warning, as the other device may have the

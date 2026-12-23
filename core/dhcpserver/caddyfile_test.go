@@ -49,6 +49,7 @@ const allDirectives = `
 		title "new client"
 		server http://127.0.0.1:1 some-token
 	}
+	probe off
 	interface lo
 	database memory
 	log debug
@@ -112,6 +113,7 @@ func TestAdaptAllDirectives(t *testing.T) {
 	srv := app.Servers[0]
 	assert.Equal(t, "127.0.0.1/8", srv.Subnet)
 	assert.Equal(t, "lo", srv.Interface)
+	assert.True(t, srv.DisableProbe)
 	require.NotNil(t, srv.DatabaseConfig)
 	assert.Equal(t, "memory", srv.DatabaseConfig.Driver)
 

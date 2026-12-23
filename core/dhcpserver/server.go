@@ -31,13 +31,6 @@ var listenDHCP = func(l zerolog.Logger, ip net.IP, ifc *net.Interface) (net.Pack
 	return socket.ListenDHCP(l, ip, ifc)
 }
 
-// probeAddress reports whether a device on the network of ifc, where the
-// server has the address ip, uses addr. Tests replace it so they don't need
-// raw sockets.
-var probeAddress = func(ctx context.Context, ifc *net.Interface, ip, addr net.IP) (bool, error) {
-	return socket.ProbeARP(ctx, ifc, ip, addr)
-}
-
 // Server serves DHCP clients on one subnet. Each server block of the Dhcpfile
 // is adapted to one Server.
 type Server struct {
@@ -62,6 +55,11 @@ type Server struct {
 	// this host isn't on the subnet.
 	DatabaseConfig *DatabaseConfig `json:"database,omitempty"`
 
+	// DisableProbe turns off the check whether a device on the subnet uses a
+	// new address before a client is offered it, which takes about a second,
+	// see CheckUnused.
+	DisableProbe bool `json:"disable_probe,omitempty"`
+
 	// HandlersRaw is the handler chain, in the order requests are passed
 	// through it. Each handler decides whether to call the next one.
 	HandlersRaw []json.RawMessage `json:"handle,omitempty" caddy:"namespace=dhcp.handlers inline_key=handler"`
@@ -78,13 +76,14 @@ type Server struct {
 	// reservations. It is opened when the server is provisioned.
 	Database lease.Database `json:"-"`
 
-	// ProbeAddress reports whether a device on the subnet uses ip. Plugins
-	// ask it before they give a client an address that, as far as the lease
-	// database knows, another client may still use. It is set when the server
-	// is provisioned, and asks with ARP, see socket.ProbeARP. It is nil if
-	// this host isn't on the subnet, which ARP doesn't reach then. Plugins
-	// assume that the address is in use if ProbeAddress is nil or fails.
-	ProbeAddress func(ctx context.Context, ip net.IP) (bool, error) `json:"-"`
+	// ProbeAddress reports whether a device on the subnet uses ip, other than
+	// the client cli. Plugins ask it before they give cli an address that, as
+	// far as the lease database knows, another client may still use. It is
+	// set when the server is provisioned, and asks with ARP, see
+	// socket.ProbeARP. It is nil if this host isn't on the subnet, which ARP
+	// doesn't reach then. Plugins assume that the address is in use if
+	// ProbeAddress is nil or fails.
+	ProbeAddress func(ctx context.Context, ip net.IP, cli lease.Client) (bool, error) `json:"-"`
 
 	peers   []*Server // all servers of the app, including this one
 	relayed bool      // whether this host isn't on the subnet
@@ -119,8 +118,8 @@ func (s *Server) Provision(ctx caddy.Context) error {
 	}
 
 	if !s.relayed {
-		s.ProbeAddress = func(ctx context.Context, ip net.IP) (bool, error) {
-			return probeAddress(ctx, &s.iface, s.IP, ip)
+		s.ProbeAddress = func(ctx context.Context, ip net.IP, cli lease.Client) (bool, error) {
+			return probeAddress(ctx, &s.iface, s.IP, ip, cli.HwAddr)
 		}
 	}
 

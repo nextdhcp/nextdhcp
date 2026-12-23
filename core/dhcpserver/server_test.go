@@ -7,6 +7,9 @@ import (
 	"time"
 
 	"github.com/insomniacslk/dhcp/dhcpv4"
+	"github.com/nextdhcp/nextdhcp/core/lease"
+	"github.com/nextdhcp/nextdhcp/core/lease/storage"
+	"github.com/nextdhcp/nextdhcp/core/lease/storage/drivers/memory"
 	"github.com/nextdhcp/nextdhcp/core/log/logtest"
 	"github.com/nextdhcp/nextdhcp/core/socket"
 	"github.com/nextdhcp/nextdhcp/plugin"
@@ -402,4 +405,30 @@ func TestForbiddenOptions(t *testing.T) {
 			})
 		}
 	}
+}
+
+// databaseWithoutDecline is a lease database that can't keep an address that
+// another device uses from being leased: it isn't a lease.Decliner.
+type databaseWithoutDecline struct{ lease.Database }
+
+// TestCheckUnusedWithoutDecline checks that a client doesn't keep the
+// reservation of an address that another device uses, which would keep it from
+// getting another address, if the lease database can't decline the address.
+func TestCheckUnusedWithoutDecline(t *testing.T) {
+	ctx := context.Background()
+	cli := lease.NewClient(net.HardwareAddr{0, 1, 2, 3, 4, 5})
+	ip, other := net.IP{10, 0, 0, 5}, net.IP{10, 0, 0, 6}
+
+	srv := &Server{
+		Database: databaseWithoutDecline{storage.NewDatabase(memory.New())},
+		ProbeAddress: func(_ context.Context, addr net.IP, _ lease.Client) (bool, error) {
+			return addr.Equal(ip), nil
+		},
+	}
+
+	require.NoError(t, srv.Database.Reserve(ctx, ip, cli))
+	assert.False(t, srv.CheckUnused(ctx, ip, cli))
+
+	require.NoError(t, srv.Database.Reserve(ctx, other, cli))
+	assert.True(t, srv.CheckUnused(ctx, other, cli))
 }

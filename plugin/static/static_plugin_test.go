@@ -357,8 +357,8 @@ func TestStaticAddressHandedOver(t *testing.T) {
 				}
 
 				var asked []string
-				srv.ProbeAddress = func(_ context.Context, ip net.IP) (bool, error) {
-					asked = append(asked, ip.String())
+				srv.ProbeAddress = func(_ context.Context, ip net.IP, cli lease.Client) (bool, error) {
+					asked = append(asked, ip.String()+" for "+cli.HwAddr.String())
 					return probe.used, probe.err
 				}
 
@@ -377,7 +377,7 @@ func TestStaticAddressHandedOver(t *testing.T) {
 				require.NoError(t, err)
 				require.NoError(t, p.ServeDHCP(ctx, req, res))
 
-				assert.Equal(t, []string{"127.0.0.50"}, asked)
+				assert.Equal(t, []string{"127.0.0.50 for " + mac.String()}, asked)
 
 				leases, err := srv.Database.Leases(ctx)
 				require.NoError(t, err)

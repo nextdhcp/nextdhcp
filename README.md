@@ -99,6 +99,7 @@ NextDHCP then stops serving and starts again with the new configuration, so the 
 - [**nextserver**](./plugin/nextserver) - advertise a TFTP boot server. Without it, clients that get the name of a boot file are told to boot from NextDHCP's own host
 - [**bootfile**](./plugin/bootfile) - set the boot file for network-booting (PXE) clients, separately for BIOS and UEFI
 - [**option**](./plugin/option) - configure any DHCP options
+- [**probe**](./plugin/probe) - turn off the check whether a device already uses a new IP address
 - [**ranges**](./plugin/ranges) - lease IP addresses from pre-defined IP ranges
 - [**servername**](./plugin/servername) - sets the server hostname on DHCP messages
 - [**static**](./plugin/static) - lease static IP addresses to clients based on their MAC address

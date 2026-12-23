@@ -265,14 +265,17 @@ func TestReceiveFilter(t *testing.T) {
 }
 
 // TestARPSocketNetwork checks with real sockets that the socket of ProbeARP
-// only receives the ARP packets of the network of its interface, and not
-// those of a VLAN, where another device may use the same address. It needs
-// CAP_NET_RAW.
+// only receives the ARP packets that the address it's opened for sends, and
+// only those of the network of its interface, and not those of a VLAN, where
+// another device may use the same address. It needs CAP_NET_RAW.
 func TestARPSocketNetwork(t *testing.T) {
 	lo, err := interfaces.ByIP(net.IP{127, 0, 0, 1})
 	require.NoError(t, err)
 
-	conn, err := arpListenPacket(lo)
+	ip, otherIP := net.IP{10, 0, 0, 6}, net.IP{10, 0, 0, 5}
+	otherMAC := net.HardwareAddr{0x02, 0, 0, 0, 0, 0xdd}
+
+	conn, err := arpListenPacket(lo, ip)
 	if os.IsPermission(err) {
 		t.Skip("opening an AF_PACKET socket is not permitted")
 	}
@@ -283,16 +286,17 @@ func TestARPSocketNetwork(t *testing.T) {
 	require.NoError(t, err)
 	defer sender.Close()
 
-	arp := func(sender net.IP) []byte {
-		frame, err := arpRequest(testClientMAC, sender, testServerIP)
+	arp := func(mac net.HardwareAddr, ip net.IP) []byte {
+		frame, err := arpRequest(mac, ip, testServerIP)
 		require.NoError(t, err)
 
 		return frame
 	}
 
 	for _, frame := range [][]byte{
-		tagged(arp(net.IP{10, 0, 0, 5}), 300),
-		arp(net.IP{10, 0, 0, 6}),
+		tagged(arp(otherMAC, ip), 300),
+		arp(otherMAC, otherIP),
+		arp(testClientMAC, ip),
 	} {
 		_, err := sender.WriteTo(frame, &packet.Addr{HardwareAddr: ethernetBroadcast})
 		require.NoError(t, err)
@@ -304,7 +308,8 @@ func TestARPSocketNetwork(t *testing.T) {
 	n, _, err := conn.ReadFrom(buf)
 	require.NoError(t, err)
 
-	ip, ok := arpSender(buf[:n])
+	mac, received, ok := arpSender(buf[:n])
 	require.True(t, ok)
-	assert.Equal(t, "10.0.0.6", ip.String(), "the ARP packet of the VLAN was received")
+	assert.Equal(t, ip.String(), received.String(), "the ARP packet of another address was received")
+	assert.Equal(t, testClientMAC, mac, "the ARP packet of the VLAN was received")
 }

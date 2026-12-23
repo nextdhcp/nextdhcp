@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"time"
 
 	"github.com/insomniacslk/dhcp/dhcpv4"
@@ -12,9 +13,9 @@ import (
 	"github.com/nextdhcp/nextdhcp/core/log"
 )
 
-// declineTime is how long an IP address that a client declined isn't leased.
-// The device that uses it may have it configured, so another client would
-// find it in use too.
+// declineTime is how long an IP address that another device uses isn't leased,
+// as a client declined it or as the server found out itself. The device may
+// have it configured, so other clients would find it in use too.
 const declineTime = time.Hour
 
 // release serves req, a DHCPRELEASE that no handler served: the client's
@@ -47,19 +48,28 @@ func (s *Server) decline(ctx context.Context, req *dhcpv4.DHCPv4) error {
 	l := log.With(ctx, s.logger)
 	cli, ip := lease.ClientOf(req), req.RequestedIPAddress()
 
-	decliner, ok := s.Database.(lease.Decliner)
-	if !ok {
-		return fmt.Errorf("%s declined IP %s, which another device uses, but the lease database (%T) can't keep it from being leased", cli.HwAddr, ip, s.Database)
-	}
-
-	until := time.Now().Add(declineTime)
-	if err := decliner.Decline(ctx, ip, cli, until); err != nil {
-		return fmt.Errorf("failed to decline IP %s for %s: %w", ip, cli.HwAddr, err)
+	until, err := s.keepFromClients(ctx, ip, cli)
+	if err != nil {
+		return fmt.Errorf("failed to decline IP %s for %s, which another device uses: %w", ip, cli.HwAddr, err)
 	}
 
 	l.Warn().Msgf("declined IP %s of %s: another device on the network uses it, so it isn't leased until %s", ip, cli.HwAddr, until.Format(time.RFC3339))
 
 	return ErrNoResponse
+}
+
+// keepFromClients keeps ip, which is leased to cli or reserved for it, but used
+// by another device, from being leased for declineTime. The lease or
+// reservation of cli ends. It returns when the address is available again.
+func (s *Server) keepFromClients(ctx context.Context, ip net.IP, cli lease.Client) (until time.Time, err error) {
+	decliner, ok := s.Database.(lease.Decliner)
+	if !ok {
+		return until, fmt.Errorf("the lease database (%T) can't keep it from being leased", s.Database)
+	}
+
+	until = time.Now().Add(declineTime)
+
+	return until, decliner.Decline(ctx, ip, cli, until)
 }
 
 // withdrawOffer frees the address that the server offered to the client that

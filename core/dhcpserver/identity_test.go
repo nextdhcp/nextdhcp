@@ -174,7 +174,7 @@ func TestSharedHardwareAddress(t *testing.T) {
 func TestStaticClientIdentifier(t *testing.T) {
 	mac := net.HardwareAddr{0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff}
 
-	p := &prober{used: true}
+	p := new(prober)
 	useProber(t, p)
 	conn := startApp(t, `
 127.0.0.1/8 {

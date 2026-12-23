@@ -181,7 +181,7 @@ func TestDeclineStaticAddress(t *testing.T) {
 	client := net.HardwareAddr{0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff}
 	static := net.IP{127, 0, 0, 50}
 
-	p := &prober{used: true}
+	p := &prober{used: []string{static.String()}}
 	useProber(t, p)
 	conn := startApp(t, smallRangeDhcpfile)
 
@@ -198,7 +198,7 @@ func TestDeclineStaticAddress(t *testing.T) {
 
 	// the other device is gone, so the client moves to its static address
 	p.mu.Lock()
-	p.used = false
+	p.used = nil
 	p.mu.Unlock()
 
 	nak := conn.renew(t, client, net.IP{127, 0, 0, 100})

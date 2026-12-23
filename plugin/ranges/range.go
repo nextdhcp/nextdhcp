@@ -19,10 +19,11 @@ import (
 	"github.com/nextdhcp/nextdhcp/core/log/caddylog"
 	"github.com/nextdhcp/nextdhcp/plugin"
 	"github.com/rs/zerolog"
+	"golang.org/x/sync/singleflight"
 )
 
 func init() {
-	caddy.RegisterModule(RangePlugin{})
+	caddy.RegisterModule(new(RangePlugin))
 	dhcpserver.RegisterHandlerDirective("range", setupRange)
 }
 
@@ -40,10 +41,19 @@ type RangePlugin struct {
 
 	// L holds the logger to use
 	L zerolog.Logger `json:"-"`
+
+	// checkUnused reports whether no other device uses a new address that is
+	// reserved for a client, see dhcpserver.Server.CheckUnused. Provision
+	// copies this from the server
+	checkUnused func(ctx context.Context, ip net.IP, cli lease.Client) bool
+
+	// searches are the searches for an address that are in progress, by the
+	// ID of the client
+	searches singleflight.Group
 }
 
 // CaddyModule returns the Caddy module information.
-func (RangePlugin) CaddyModule() caddy.ModuleInfo {
+func (*RangePlugin) CaddyModule() caddy.ModuleInfo {
 	return caddy.ModuleInfo{
 		ID:  "dhcp.handlers.range",
 		New: func() caddy.Module { return new(RangePlugin) },
@@ -65,6 +75,7 @@ func (p *RangePlugin) Provision(ctx caddy.Context) error {
 	}
 
 	p.Network = srv.Network
+	p.checkUnused = srv.CheckUnused
 	p.L = caddylog.Logger(ctx)
 	p.Ranges = iprange.Merge(p.Ranges)
 
@@ -90,9 +101,16 @@ func (p *RangePlugin) Wrap(next plugin.Handler) plugin.Handler {
 //   - the address that wasn't leased for the longest time
 //
 // The first two are the addresses that the lease database has on record for
-// the client. An address that isn't available to it is skipped.
+// the client. An address that isn't available to it is skipped, and so is a
+// new one that another device uses. It takes a while to find out that none
+// does, see checkUnused.
 func (p *RangePlugin) findUnboundAddr(ctx context.Context, cli lease.Client, requested net.IP, db lease.Database) (net.IP, error) {
 	l := log.With(ctx, p.L)
+
+	records := p.records(ctx, db, cli)
+	isNew := func(ip net.IP) bool {
+		return !slices.ContainsFunc(records, func(r lease.ClientRecord) bool { return r.IP.Equal(ip) })
+	}
 
 	released := false
 
@@ -107,7 +125,7 @@ func (p *RangePlugin) findUnboundAddr(ctx context.Context, cli lease.Client, req
 
 		switch {
 		case err == nil:
-			return true, nil
+			return !isNew(ip) || p.checkUnused(ctx, ip, cli), nil
 		case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled), errors.Is(err, lease.ErrNoHardwareAddress):
 			return false, err
 		}
@@ -118,7 +136,7 @@ func (p *RangePlugin) findUnboundAddr(ctx context.Context, cli lease.Client, req
 	}
 
 	var preferred []net.IP
-	for _, r := range p.records(ctx, db, cli) {
+	for _, r := range records {
 		preferred = append(preferred, r.IP)
 	}
 	if ipIsSet(requested) {
@@ -233,10 +251,16 @@ func (p *RangePlugin) releaseOutsideRanges(ctx context.Context, cli lease.Client
 // DHCPDISCOVER req, an address of the ranges. It fails if there is none for
 // the client.
 func (p *RangePlugin) offer(ctx context.Context, req, res *dhcpv4.DHCPv4, cli lease.Client, db lease.Database) error {
-	ip, err := p.findUnboundAddr(ctx, cli, req.RequestedIPAddress(), db)
+	// The copies of a DHCPDISCOVER that are served at the same time wait for
+	// the same address. A client sends the message again if it takes too long
+	// to find out whether a device uses the address
+	found, err, _ := p.searches.Do(string(cli.ID), func() (any, error) {
+		return p.findUnboundAddr(ctx, cli, req.RequestedIPAddress(), db)
+	})
 	if err != nil {
 		return err
 	}
+	ip := found.(net.IP)
 
 	l := log.With(ctx, p.L)
 	l.Debug().Msgf("found unbound address for %s: %s", req.ClientHWAddr, ip)
