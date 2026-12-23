@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"sync"
 	"time"
 
 	"github.com/nextdhcp/nextdhcp/core/lease"
@@ -14,6 +15,11 @@ import (
 
 // Database implements lease.Database
 type Database struct {
+	// lock is held while an entry of the storage is looked up and then
+	// changed, so that messages that are served at the same time, like the
+	// copies of one that several relay agents forward, don't interfere
+	lock sync.Mutex
+
 	store    LeaseStorage
 	l        zerolog.Logger
 	static   staticReservations
@@ -199,6 +205,9 @@ func (db *Database) adopt(ctx context.Context, cli lease.Client) error {
 // Reserve implements lease.Database. It fails with
 // lease.ErrNoHardwareAddress for a client without ID and hardware address.
 func (db *Database) Reserve(ctx context.Context, ip net.IP, cli lease.Client) error {
+	db.lock.Lock()
+	defer db.lock.Unlock()
+
 	if err := db.identify(ctx, &cli); err != nil {
 		return err
 	}
@@ -209,6 +218,9 @@ func (db *Database) Reserve(ctx context.Context, ip net.IP, cli lease.Client) er
 // Lease implements lease.Database. It fails with lease.ErrNoHardwareAddress
 // for a client without ID and hardware address.
 func (db *Database) Lease(ctx context.Context, ip net.IP, cli lease.Client, leaseTime time.Duration, renew bool) (time.Duration, error) {
+	db.lock.Lock()
+	defer db.lock.Unlock()
+
 	if err := db.identify(ctx, &cli); err != nil {
 		return 0, err
 	}
@@ -221,6 +233,9 @@ func (db *Database) Lease(ctx context.Context, ip net.IP, cli lease.Client, leas
 // and with lease.ErrNoHardwareAddress if the client has neither an ID nor a
 // hardware address.
 func (db *Database) Release(ctx context.Context, ip net.IP, cli *lease.Client) error {
+	db.lock.Lock()
+	defer db.lock.Unlock()
+
 	if err := db.identify(ctx, cli); err != nil {
 		return err
 	}
@@ -231,6 +246,9 @@ func (db *Database) Release(ctx context.Context, ip net.IP, cli *lease.Client) e
 // DeleteReservation implements lease.Database. Given a client without ID and
 // hardware address, it fails with lease.ErrNoHardwareAddress.
 func (db *Database) DeleteReservation(ctx context.Context, ip net.IP, cli *lease.Client) error {
+	db.lock.Lock()
+	defer db.lock.Unlock()
+
 	if err := db.identify(ctx, cli); err != nil {
 		return err
 	}
@@ -242,6 +260,9 @@ func (db *Database) DeleteReservation(ctx context.Context, ip net.IP, cli *lease
 // address is leased or reserved to another client, and with
 // lease.ErrNoHardwareAddress for a client without ID and hardware address.
 func (db *Database) Decline(ctx context.Context, ip net.IP, cli lease.Client, until time.Time) error {
+	db.lock.Lock()
+	defer db.lock.Unlock()
+
 	if err := db.identify(ctx, &cli); err != nil {
 		return err
 	}
@@ -255,6 +276,9 @@ func (db *Database) Decline(ctx context.Context, ip net.IP, cli lease.Client, un
 // see adopt. The database has no records of a client without ID and hardware
 // address.
 func (db *Database) ClientRecords(ctx context.Context, cli lease.Client) ([]lease.ClientRecord, error) {
+	db.lock.Lock()
+	defer db.lock.Unlock()
+
 	hwID := lease.HardwareAddrID(cli.HwAddr)
 
 	var records []lease.ClientRecord
@@ -330,6 +354,9 @@ func (db *Database) ReserveStatic(ctx context.Context, r lease.ReservedAddress) 
 
 // RemoveStaticConflicts implements lease.StaticReserver
 func (db *Database) RemoveStaticConflicts(ctx context.Context) error {
+	db.lock.Lock()
+	defer db.lock.Unlock()
+
 	var errs []error
 	for _, r := range db.static.list() {
 		// a lease of another client that hasn't expired may still be in use

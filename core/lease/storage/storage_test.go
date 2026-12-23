@@ -5,6 +5,8 @@ import (
 	"io"
 	"net"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -166,6 +168,75 @@ func TestReserveStaticInvalid(t *testing.T) {
 	// static reservations don't expire
 	expires := time.Now().Add(time.Hour)
 	assert.Error(t, db.ReserveStatic(ctx, lease.ReservedAddress{Client: client, IP: net.IP{10, 0, 0, 1}, Expires: &expires}))
+}
+
+// TestConcurrentRequests checks that copies of a client's message that are
+// served at the same time, for example as two relay agents forward it, all
+// succeed, and that an IP address is only given to one of several clients.
+func TestConcurrentRequests(t *testing.T) {
+	const requests = 8
+
+	ctx := context.Background()
+
+	// concurrently calls f several times at once, and returns how many of
+	// the calls succeeded
+	concurrently := func(f func(i int) error) int {
+		var (
+			start     = make(chan struct{})
+			wg        sync.WaitGroup
+			succeeded atomic.Int32
+		)
+
+		for i := range requests {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+
+				if f(i) == nil {
+					succeeded.Add(1)
+				}
+			}()
+		}
+
+		close(start)
+		wg.Wait()
+
+		return int(succeeded.Load())
+	}
+
+	client := func(i int) lease.Client {
+		return lease.Client{HwAddr: net.HardwareAddr{0, 0, 0, 0, byte(i >> 8), byte(i)}}
+	}
+
+	forEachDriver(t, func(t *testing.T, store storage.LeaseStorage) {
+		db := storage.NewDatabase(store)
+
+		for round := range 20 {
+			ip := net.IP{10, 0, 0, byte(round)}
+			same := client(1000 + round)
+
+			assert.Equal(t, requests, concurrently(func(int) error {
+				return db.Reserve(ctx, ip, same)
+			}), "reserve")
+			assert.Equal(t, requests, concurrently(func(int) error {
+				_, err := db.Lease(ctx, ip, same, time.Hour, false)
+				return err
+			}), "lease")
+
+			ip = net.IP{10, 0, 1, byte(round)}
+			assert.Equal(t, requests, concurrently(func(int) error {
+				_, err := db.Lease(ctx, ip, client(2000+round), time.Hour, false)
+				return err
+			}), "lease without reservation")
+
+			// different clients that ask for the same address
+			ip = net.IP{10, 0, 2, byte(round)}
+			assert.Equal(t, 1, concurrently(func(i int) error {
+				return db.Reserve(ctx, ip, client(3000+requests*round+i))
+			}), "different clients")
+		}
+	})
 }
 
 // TestReserveExpiredOfOtherClient checks that an IP address whose reservation
