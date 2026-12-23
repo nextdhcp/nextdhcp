@@ -20,11 +20,11 @@ default:
 |-------------|----------------------|-------------------------------------|
 | msgtype     | "DISCOVER", "REQUEST"| The message type                    |
 | yourip      | "10.0.0.1"           | The IP address the client gets, or "0.0.0.0" if it gets none |
-| clientip    | "192.168.0.100"      | The current IP address of the client|
+| clientip    | "192.168.0.100"      | The current IP address of the client, or "0.0.0.0" if it has none, like a client that asks for a new one |
 | hwaddr      | "de:ad:be:ef:01:02"  | The MAC address of the client       |
-| requestedip | "192.168.0.101"      | The IP requested by the client      |
+| requestedip | "192.168.0.101"      | The IP requested by the client, or nothing if it requests none |
 | hostname    | "example.com"        | The hostname of the client          |
-| gwip        | "10.17.0.2"          | The IP address of the relay host    |
+| gwip        | "10.17.0.2"          | The IP address of the relay host, or "0.0.0.0" if there is none |
 | state       | "renew", "binding"   | The current state of the client     |
 
 ## Options
