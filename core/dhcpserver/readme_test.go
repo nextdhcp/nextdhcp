@@ -87,7 +87,9 @@ func loopbackDhcpfile(example string) (string, error) {
 	// The examples have the keys of a server block, and its opening brace,
 	// on one line
 	for _, sb := range serverBlocks {
-		keys, err := loopbackKeys(sb.GetKeysText())
+		hasInterface := slices.ContainsFunc(sb.Segments, func(seg caddyfile.Segment) bool { return seg.Directive() == "interface" })
+
+		keys, err := loopbackKeys(sb.GetKeysText(), hasInterface)
 		if err != nil {
 			return "", err
 		}
@@ -113,7 +115,10 @@ func loopbackDhcpfile(example string) (string, error) {
 	return strings.Join(lines, "\n"), nil
 }
 
-func loopbackKeys(keys []string) (string, error) {
+// loopbackKeys returns the keys of a server block for the loopback interface.
+// Only a block with an interface directive can have the address of a network
+// as its key: it's for a subnet that this host isn't on, whose key is kept.
+func loopbackKeys(keys []string, hasInterface bool) (string, error) {
 	switch {
 	case len(keys) == 1:
 		ip, ipNet, err := net.ParseCIDR(keys[0])
@@ -123,6 +128,10 @@ func loopbackKeys(keys []string) (string, error) {
 			}
 
 			return "lo", nil
+		}
+
+		if ip.Equal(ipNet.IP) && hasInterface {
+			return keys[0], nil
 		}
 
 		if ip.Equal(ipNet.IP) {
