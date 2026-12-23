@@ -99,6 +99,7 @@ func TestServersOnOneInterface(t *testing.T) {
 		address = net.IP{10, 66, 0, 100} // leased by the second server
 	)
 
+	useHostAddresses(t, first, second)
 	conns := startServers(t, `
 127.0.0.1/8 {
 	database memory
@@ -250,6 +251,8 @@ func TestBootReply(t *testing.T) {
 // configured for it, also if the interface has no hardware address, like the
 // loopback interface, instead of another one that has the server's address.
 func TestConfiguredInterface(t *testing.T) {
+	useHostAddresses(t, net.IP{10, 66, 0, 1})
+
 	var used string
 	app := provisionApp(t, "10.66.0.1/24 {\n\tinterface lo\n\tdatabase memory\n}\n", nil)
 	for _, srv := range app.Servers {

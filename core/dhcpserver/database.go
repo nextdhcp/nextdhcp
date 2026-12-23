@@ -18,9 +18,16 @@ type DatabaseConfig struct {
 }
 
 func (s *Server) openDatabase() error {
+	// each subnet has a file of its own. If this host isn't on the subnet, the
+	// address of the server is the one of another subnet
+	name := s.IP
+	if s.relayed {
+		name = s.Network.IP
+	}
+
 	driver := "bolt"
 	options := map[string][]string{
-		"file": {s.IP.String() + ".db"},
+		"file": {name.String() + ".db"},
 	}
 
 	if s.DatabaseConfig != nil {

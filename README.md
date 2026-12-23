@@ -63,6 +63,19 @@ Or, if you need to serve multiple subnets or multiple network interfaces you can
 }
 ```
 
+NextDHCP also serves subnets that its host isn't on, if DHCP relay agents on them, like their routers, forward the messages of clients to it. Name the interface that the relay agents' messages arrive on:
+
+```
+10.2.0.0/24 {
+    interface eth0
+    lease 1h
+    range 10.2.0.100 10.2.0.200
+    option router 10.2.0.1
+}
+```
+
+The relay agents must send the messages to the IP address of that interface. Clients get an address of the server block whose subnet the address of their relay agent is on, and NextDHCP ignores relay agents on other subnets.
+
 Place your configuration into a file called `Dhcpfile` and start NextDHCP as root:
 
 ```sh

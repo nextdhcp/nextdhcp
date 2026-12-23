@@ -123,6 +123,22 @@ func ContainsOn(name string, ip net.IP) (*net.IPNet, error) {
 	return found.ipNet, nil
 }
 
+// IPv4 returns the first IPv4 address of ifc
+func IPv4(ifc *net.Interface) (net.IP, error) {
+	networks, err := attachedNetworks(ifc)
+	if err != nil {
+		return nil, err
+	}
+
+	for _, n := range networks {
+		if ip := n.ipNet.IP.To4(); ip != nil {
+			return ip, nil
+		}
+	}
+
+	return nil, fmt.Errorf("interface %s has no IPv4 address", ifc.Name)
+}
+
 // ByNameOrCIDR first tries to parse a CIDR IP subnet
 // notation in value and will fill the IP and IPNet values of
 // cfg accordingly. If value is not a valid CIDR notation

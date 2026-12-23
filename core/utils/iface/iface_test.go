@@ -107,3 +107,15 @@ func TestByNameOrCIDR(t *testing.T) {
 	_, _, err = ByNameOrCIDR("notAnIpOrInterface")
 	require.Error(t, err)
 }
+
+func TestIPv4(t *testing.T) {
+	lo, err := net.InterfaceByName("lo")
+	require.NoError(t, err)
+
+	ip, err := IPv4(lo)
+	require.NoError(t, err)
+	assert.Equal(t, "127.0.0.1", ip.String())
+
+	_, err = IPv4(&net.Interface{Index: 1 << 30, Name: "none"})
+	assert.Error(t, err)
+}

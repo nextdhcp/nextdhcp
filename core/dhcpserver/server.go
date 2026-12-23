@@ -43,11 +43,15 @@ type Server struct {
 	// Subnet is the subnet to serve, and is required. It is either an IPv4
 	// address in CIDR notation, where the address is the server's own address
 	// on the subnet (for example 192.168.0.1/24), or the name of a network
-	// interface that has exactly one IPv4 address.
+	// interface that has exactly one IPv4 address. If this host isn't on the
+	// subnet, DHCP relay agents on it must forward the messages of clients to
+	// the server, and Interface is required.
 	Subnet string `json:"subnet,omitempty"`
 
 	// Interface is the name of the network interface to serve the subnet on.
-	// It defaults to the interface that has the server's address assigned.
+	// It defaults to the interface that has the server's address assigned. If
+	// this host isn't on the subnet, it is the one that receives the messages
+	// of relay agents, which must send them to its address.
 	Interface string `json:"interface,omitempty"`
 
 	// DatabaseConfig configures the lease database. It defaults to a bolt
@@ -58,8 +62,9 @@ type Server struct {
 	// through it. Each handler decides whether to call the next one.
 	HandlersRaw []json.RawMessage `json:"handle,omitempty" caddy:"namespace=dhcp.handlers inline_key=handler"`
 
-	// IP is the server's own address on the subnet. It is set when the server
-	// is provisioned.
+	// IP is the server's own address on the subnet, or the one of the
+	// interface if this host isn't on the subnet. It is set when the server is
+	// provisioned.
 	IP net.IP `json:"-"`
 
 	// Network is the subnet. It is set when the server is provisioned.
@@ -72,11 +77,14 @@ type Server struct {
 	// ProbeAddress reports whether a device on the subnet uses ip. Plugins
 	// ask it before they give a client an address that, as far as the lease
 	// database knows, another client may still use. It is set when the server
-	// is provisioned, and asks with ARP, see socket.ProbeARP. Plugins assume
-	// that the address is in use if ProbeAddress is nil or fails.
+	// is provisioned, and asks with ARP, see socket.ProbeARP. It is nil if
+	// this host isn't on the subnet, which ARP doesn't reach then. Plugins
+	// assume that the address is in use if ProbeAddress is nil or fails.
 	ProbeAddress func(ctx context.Context, ip net.IP) (bool, error) `json:"-"`
 
-	peers  []*Server            // all servers of the app, including this one
+	peers   []*Server // all servers of the app, including this one
+	relayed bool      // whether this host isn't on the subnet
+
 	iface  net.Interface        // the interface the subnet is served on
 	store  storage.LeaseStorage // the storage of the lease database
 	chain  plugin.Handler       // the first handler of the chain
@@ -102,20 +110,14 @@ func (s *Server) Provision(ctx caddy.Context) error {
 	s.IP = ip
 	s.Network = *ipNet
 
-	if s.Interface != "" {
-		ifc, err := net.InterfaceByName(s.Interface)
-		if err != nil {
-			return fmt.Errorf("failed to find interface with name %s: %s", s.Interface, err.Error())
+	if err := s.findInterface(); err != nil {
+		return fmt.Errorf("failed to find interface for subnet %s: %w", s.Network.String(), err)
+	}
+
+	if !s.relayed {
+		s.ProbeAddress = func(ctx context.Context, ip net.IP) (bool, error) {
+			return probeAddress(ctx, &s.iface, s.IP, ip)
 		}
-		s.iface = *ifc
-	}
-
-	if !findInterface(s) {
-		return fmt.Errorf("failed to find interface for subnet %s", s.Network.String())
-	}
-
-	s.ProbeAddress = func(ctx context.Context, ip net.IP) (bool, error) {
-		return probeAddress(ctx, &s.iface, s.IP, ip)
 	}
 
 	if err := s.openDatabase(); err != nil {
@@ -155,21 +157,39 @@ func (s *Server) Cleanup() error {
 	return err
 }
 
-// findInterface sets the interface to serve the subnet on, unless one is
-// configured, to the one that has the server's address, and reports whether
-// there is one.
-func findInterface(s *Server) bool {
-	if s.iface.Name != "" {
-		return true
+// findInterface sets the interface to serve the subnet on: the configured one,
+// or else the one that has the address of the server. If this host isn't on
+// the subnet, it's the configured one that receives the messages of the DHCP
+// relay agents on the subnet, and the server uses its address.
+func (s *Server) findInterface() error {
+	if s.Interface == "" {
+		ifc, err := iface.ByIP(s.IP)
+		if err != nil {
+			return fmt.Errorf("no interface has the address %s. To serve clients of DHCP relay agents on the subnet, configure the interface that receives the messages of the relay agents", s.IP)
+		}
+		s.iface = *ifc
+
+		return nil
 	}
 
-	ifc, err := iface.ByIP(s.IP)
+	ifc, err := net.InterfaceByName(s.Interface)
 	if err != nil {
-		return false
+		return fmt.Errorf("failed to find interface with name %s: %s", s.Interface, err.Error())
+	}
+	s.iface = *ifc
+
+	// the address of the server may also be assigned to the interface later
+	if _, err := iface.ContainsOn(s.Interface, s.IP); err == nil || s.hasAddress(s.IP) {
+		return nil
 	}
 
-	s.iface = *ifc
-	return true
+	ip, err := iface.IPv4(ifc)
+	if err != nil {
+		return fmt.Errorf("this host isn't on the subnet, and relay agents can't reach it: %w", err)
+	}
+	s.IP, s.relayed = ip, true
+
+	return nil
 }
 
 func (s *Server) buildMiddlewareChain(handlers []plugin.Middleware) {
@@ -332,10 +352,6 @@ func (s *Server) serveAndLogDHCPv4(c net.PacketConn, payload []byte, addr net.Ad
 	}
 }
 
-func (s *Server) findSubnetConfig(gwIP net.IP) *Server {
-	return s
-}
-
 func (s *Server) serveDHCPv4(c net.PacketConn, payload []byte, addr net.Addr) error {
 	if !s.accepts(addr) {
 		s.logger.Debug().Msgf("ignoring a message from %s that is not for this server", addr)
@@ -354,9 +370,15 @@ func (s *Server) serveDHCPv4(c net.PacketConn, payload []byte, addr net.Addr) er
 		return nil
 	}
 
-	cfg := s.findSubnetConfig(msg.GatewayIPAddr)
+	cfg := s.serverFor(msg, addr)
 	if cfg == nil {
-		return errors.New("subnet not served")
+		if giaddr := msg.GatewayIPAddr; ipSet(giaddr) {
+			s.logger.Warn().Msgf("ignoring %s of %s: no subnet with the relay agent %s is served", msg.MessageType(), msg.ClientHWAddr, giaddr)
+		} else {
+			s.logger.Debug().Msgf("ignoring %s of %s: the subnet of interface %s isn't served", msg.MessageType(), msg.ClientHWAddr, s.iface.Name)
+		}
+
+		return nil
 	}
 
 	resp, err := dhcpv4.NewReplyFromRequest(msg)
@@ -375,7 +397,7 @@ func (s *Server) serveDHCPv4(c net.PacketConn, payload []byte, addr net.Addr) er
 
 			return nil
 		}
-	} else if cfg.leftToPeer(msg) {
+	} else if !ipSet(msg.GatewayIPAddr) && cfg.leftToPeer(msg) {
 		s.logger.Debug().Msgf("leaving %s of %s to the server of its subnet", msg.MessageType(), msg.ClientHWAddr)
 		return nil
 	}
@@ -670,14 +692,26 @@ var allHosts = net.HardwareAddr{0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
 func updateConnectionAddresses(ctx context.Context, addr net.Addr, cfg *Server, req, resp *dhcpv4.DHCPv4) net.Addr {
 	l := log.With(ctx, cfg.logger)
 
-	a, ok := addr.(*socket.Addr)
-	if !ok {
-		return addr
+	// From RFC (https://tools.ietf.org/html/rfc2131), section 4.1:
+	//
+	// If the 'giaddr' field in a DHCP message from a client is non-zero, the
+	// server sends any return messages to the 'DHCP server' port on the BOOTP
+	// relay agent whose address appears in 'giaddr'.
+	//
+	// But section 4.3.5 has it send the DHCPACK for a DHCPINFORM directly to
+	// the client, which has an address
+	if giaddr := req.GatewayIPAddr; ipSet(giaddr) {
+		if Inform(req) {
+			return &net.UDPAddr{IP: req.ClientIPAddr, Port: dhcpv4.ClientPort}
+		}
+
+		l.Debug().Msgf("sending to relay agent %s", giaddr)
+
+		return &net.UDPAddr{IP: giaddr, Port: dhcpv4.ServerPort}
 	}
 
-	// (relays not yet supported)
-	if ipSet(req.GatewayIPAddr) {
-		l.Warn().Msgf("DHCP relay agents are not yet supported. giaddr=%s", req.GatewayIPAddr)
+	a, ok := addr.(*socket.Addr)
+	if !ok {
 		return addr
 	}
 
@@ -690,8 +724,6 @@ func updateConnectionAddresses(ctx context.Context, addr net.Addr, cfg *Server, 
 		to.Local.MAC = cfg.iface.HardwareAddr
 	}
 
-	// From RFC (https://tools.ietf.org/html/rfc2131), section 4.1:
-	//
 	// If the 'giaddr' field is zero and the 'ciaddr' field is nonzero, then
 	// the server unicasts DHCPOFFER and DHCPACK messages to the address in
 	// 'ciaddr'. If 'giaddr' is zero and 'ciaddr' is zero, and the broadcast

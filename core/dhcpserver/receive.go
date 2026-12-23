@@ -47,6 +47,29 @@ func (s *Server) onSameInterface(peer *Server) bool {
 	return peer.iface.Index == s.iface.Index
 }
 
+// destination returns the IP address that the message received from addr was
+// sent to, or nil if the connection doesn't tell.
+func destination(addr net.Addr) net.IP {
+	if a, ok := addr.(*socket.Addr); ok {
+		return a.Local.IP
+	}
+
+	return nil
+}
+
+// isBroadcast reports whether ip is the address of all hosts on the network of
+// the interface. Some hosts use an address with 0 for -1, which isn't
+// standard (RFC 1122, section 3.3.6).
+func (s *Server) isBroadcast(ip net.IP) bool {
+	if ip.Equal(net.IPv4bcast) || ip.Equal(net.IPv4zero) {
+		return true
+	}
+
+	network, broadcast, ok := subnetAddresses(s.Network)
+
+	return ok && !s.relayed && (ip.Equal(network) || ip.Equal(broadcast))
+}
+
 // accepts reports whether the server serves the messages that are received
 // from addr, by the IP address they were sent to: the address of the server,
 // a broadcast address, or another address of this host. The AF_PACKET socket
@@ -57,19 +80,8 @@ func (s *Server) onSameInterface(peer *Server) bool {
 // to the address of another server on the interface is left to that server,
 // which receives it too.
 func (s *Server) accepts(addr net.Addr) bool {
-	a, ok := addr.(*socket.Addr)
-	if !ok || a.Local.IP == nil {
-		return true
-	}
-
-	// 0 for -1 in a broadcast address isn't standard, but some hosts use it
-	// (RFC 1122, section 3.3.6)
-	dst := a.Local.IP
-	if dst.Equal(s.IP) || dst.Equal(net.IPv4bcast) || dst.IsUnspecified() {
-		return true
-	}
-
-	if network, broadcast, ok := subnetAddresses(s.Network); ok && (dst.Equal(network) || dst.Equal(broadcast)) {
+	dst := destination(addr)
+	if dst == nil || dst.Equal(s.IP) || s.isBroadcast(dst) {
 		return true
 	}
 
@@ -78,6 +90,48 @@ func (s *Server) accepts(addr net.Addr) bool {
 	}
 
 	return s.hasAddress(dst)
+}
+
+// serverFor returns the server for the subnet of the client that sent msg,
+// which the server received from addr, or nil if none serves it. The subnet is
+// the one of the relay agent that forwarded msg, or the one of the interface
+// if msg has none (RFC 2131, section 4.3.1).
+//
+// A client that has an address sends some messages directly to the server,
+// like the DHCPREQUEST to renew its lease, also if it's on another subnet. They
+// have no relay agent, so the server trusts the address in ciaddr (section
+// 4.3.2).
+func (s *Server) serverFor(msg *dhcpv4.DHCPv4, addr net.Addr) *Server {
+	// with returns the server with the smallest subnet that has ip
+	with := func(ip net.IP, servers ...*Server) (found *Server) {
+		longest := -1
+		for _, srv := range servers {
+			if ones, _ := srv.Network.Mask.Size(); srv.Network.Contains(ip) && ones > longest {
+				longest, found = ones, srv
+			}
+		}
+
+		return found
+	}
+
+	servers := append([]*Server{s}, s.peers...)
+	if giaddr := msg.GatewayIPAddr; ipSet(giaddr) {
+		return with(giaddr, servers...)
+	}
+
+	if ciaddr := msg.ClientIPAddr; ipSet(ciaddr) && !s.isBroadcast(destination(addr)) {
+		relayed := slices.DeleteFunc(servers, func(srv *Server) bool { return !srv.relayed && srv != s })
+		if srv := with(ciaddr, relayed...); srv != nil {
+			return srv
+		}
+	}
+
+	// a client on the network of the interface
+	if s.relayed {
+		return nil
+	}
+
+	return s
 }
 
 // identifiedBy reports whether id, the server identifier of a message,
@@ -118,6 +172,6 @@ func (s *Server) leftToPeer(msg *dhcpv4.DHCPv4) bool {
 	return s.hasPeer(func(peer *Server) bool {
 		ones, _ := peer.Network.Mask.Size()
 
-		return s.onSameInterface(peer) && peer.Network.Contains(ip) && ones > own
+		return s.onSameInterface(peer) && !peer.relayed && peer.Network.Contains(ip) && ones > own
 	})
 }
