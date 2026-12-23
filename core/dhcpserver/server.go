@@ -356,8 +356,6 @@ func (s *Server) serveDHCPv4(c net.PacketConn, payload []byte, addr net.Addr) er
 		return err
 	}
 
-	resp.ServerIPAddr = cfg.IP
-
 	// If the request message has the server identifier option set we must check
 	// if it identifies our server and drop the request entirely if not
 	if id := msg.ServerIdentifier(); ipSet(id) {
@@ -420,7 +418,16 @@ func (s *Server) serveDHCPv4(c net.PacketConn, payload []byte, addr net.Addr) er
 		}
 
 		clearNak(msg, resp)
+		cfg.explainNak(msg, resp)
+	} else {
+		setBootServer(resp, cfg.IP)
 	}
+
+	if Ack(resp) {
+		resp.ClientIPAddr = msg.ClientIPAddr
+	}
+
+	setServerOptions(msg, resp, cfg.IP)
 
 	addr = updateConnectionAddresses(ctx, addr, cfg, msg, resp)
 
@@ -580,73 +587,148 @@ func clearNak(req, resp *dhcpv4.DHCPv4) {
 	}
 }
 
-// updateConnectionAddresses tries to get the correct source and destination connection tuples (IP + MAC)
-// as defined by RCP
+// explainNak adds the reason why the client is refused to resp, the DHCPNAK
+// for req, unless a handler added one (RFC 2131, table 3, and RFC 2132,
+// section 9.9).
+func (s *Server) explainNak(req, resp *dhcpv4.DHCPv4) {
+	if resp.Options.Has(dhcpv4.OptionMessage) {
+		return
+	}
+
+	ip := req.RequestedIPAddress()
+	if !ipSet(ip) {
+		ip = req.ClientIPAddr
+	}
+
+	reason := fmt.Sprintf("address %s is not available", ip)
+	if !s.Network.Contains(ip) {
+		reason = fmt.Sprintf("address %s is not on this network", ip)
+	}
+
+	resp.UpdateOption(dhcpv4.OptMessage(reason))
+}
+
+// setBootServer sets the address of the server that the client boots from in
+// resp, a response to a server with the address ip, unless a handler set it.
+// If resp only has the name of a boot file, that's the server itself. A
+// server may only return its own address if it is prepared to supply the next
+// bootstrap service (RFC 2131, section 2), so a client that boots nothing
+// gets none.
+func setBootServer(resp *dhcpv4.DHCPv4, ip net.IP) {
+	if ipSet(resp.ServerIPAddr) {
+		return
+	}
+
+	if resp.BootFileName != "" || resp.Options.Has(dhcpv4.OptionBootfileName) {
+		resp.ServerIPAddr = ip
+	}
+}
+
+// clientOptions are the options that only clients send (RFC 2131, table 3).
+var clientOptions = []dhcpv4.OptionCode{
+	dhcpv4.OptionRequestedIPAddress,
+	dhcpv4.OptionParameterRequestList,
+	dhcpv4.OptionMaximumDHCPMessageSize,
+}
+
+// setServerOptions sets the options that a server with the address ip must
+// set in each response, whatever the handlers did with them, in resp, the
+// response to req, and removes those that it must not send (RFC 2131, table
+// 3). The client identifier is the one the client sent, if it sent one (RFC
+// 6842, section 3).
+func setServerOptions(req, resp *dhcpv4.DHCPv4, ip net.IP) {
+	for _, code := range clientOptions {
+		resp.Options.Del(code)
+	}
+
+	resp.UpdateOption(dhcpv4.OptServerIdentifier(ip))
+
+	resp.Options.Del(dhcpv4.OptionClientIdentifier)
+	if id := req.Options.Get(dhcpv4.OptionClientIdentifier); id != nil {
+		resp.UpdateOption(dhcpv4.OptClientIdentifier(id))
+	}
+}
+
+// allHosts is the hardware address of all hosts on an Ethernet network.
+var allHosts = net.HardwareAddr{0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
+
+// updateConnectionAddresses returns the address to send resp, the response to
+// req, to. addr is the address that req was received from
 func updateConnectionAddresses(ctx context.Context, addr net.Addr, cfg *Server, req, resp *dhcpv4.DHCPv4) net.Addr {
 	l := log.With(ctx, cfg.logger)
 
-	// From RFC (https://tools.ietf.org/html/rfc2131):
-	//
+	a, ok := addr.(*socket.Addr)
+	if !ok {
+		return addr
+	}
+
 	// (relays not yet supported)
+	if ipSet(req.GatewayIPAddr) {
+		l.Warn().Msgf("DHCP relay agents are not yet supported. giaddr=%s", req.GatewayIPAddr)
+		return addr
+	}
+
+	// The response is sent from the address of the server, and from the
+	// hardware address that the request was sent to, if it was sent to the
+	// server only
+	to := &socket.Addr{RawAddr: a.RawAddr, Local: a.Local}
+	if !a.Local.IP.Equal(cfg.IP) {
+		to.Local.IP = cfg.IP
+		to.Local.MAC = cfg.iface.HardwareAddr
+	}
+
+	// From RFC (https://tools.ietf.org/html/rfc2131), section 4.1:
 	//
-	// [If the 'giaddr' field in a DHCP message from a client is non-zero,
-	// the server sends any return messages to the 'DHCP server' port on the
-	// BOOTP relay agent whose address appears in 'giaddr'.] If the 'giaddr'
-	// field is zero and the 'ciaddr' field is nonzero, then the server
-	// unicasts DHCPOFFER and DHCPACK messages to the address in 'ciaddr'.
-	// If 'giaddr' is zero and 'ciaddr' is zero, and the broadcast bit is
-	// set, then the server broadcasts DHCPOFFER and DHCPACK messages to
-	// 0xffffffff. If the broadcast bit is not set and 'giaddr' is zero and
+	// If the 'giaddr' field is zero and the 'ciaddr' field is nonzero, then
+	// the server unicasts DHCPOFFER and DHCPACK messages to the address in
+	// 'ciaddr'. If 'giaddr' is zero and 'ciaddr' is zero, and the broadcast
+	// bit is set, then the server broadcasts DHCPOFFER and DHCPACK messages
+	// to 0xffffffff. If the broadcast bit is not set and 'giaddr' is zero and
 	// 'ciaddr' is zero, then the server unicasts DHCPOFFER and DHCPACK
 	// messages to the client's hardware address and 'yiaddr' address.  In
 	// all cases, when 'giaddr' is zero, the server broadcasts any DHCPNAK
 	// messages to 0xffffffff.
-	if a, ok := addr.(*socket.Addr); ok {
-		// if we known our local IP and MAC address we'll use that for sending
-		if a.Local.IP.IsUnspecified() || a.Local.IP.String() == "255.255.255.255" {
-			a.Local.MAC = cfg.iface.HardwareAddr
-			a.Local.IP = cfg.IP
-		}
+	//
+	// [...] the DHCP message SHOULD be sent as an IP broadcast using an IP
+	// broadcast address (preferably 0xffffffff) as the IP destination address
+	// and the link-layer broadcast address as the link-layer destination
+	// address. [...] the message SHOULD be sent as an IP unicast to the IP
+	// address specified in the 'yiaddr' field and the link-layer address
+	// specified in the 'chaddr' field.  If unicasting is not possible, the
+	// message MAY be sent as an IP broadcast
+	switch {
+	case Nak(resp):
+		// Check for DHCPNAK first: it's broadcast whatever ciaddr and the
+		// broadcast bit say. A client that is refused the address it
+		// asked for in INIT-REBOOT or SELECTING state has no address, so
+		// it doesn't accept unicasts to yiaddr, which is zero
+		to.IP, to.MAC = net.IPv4bcast.To4(), allHosts
+		l.Debug().Msg("broadcasting (NAK)")
 
-		if req.GatewayIPAddr == nil || req.GatewayIPAddr.IsUnspecified() {
-			// Check for DHCPNAK first: it's broadcast whatever ciaddr and the
-			// broadcast bit say. A client that is refused the address it
-			// asked for in INIT-REBOOT or SELECTING state has no address, so
-			// it doesn't accept unicasts to yiaddr, which is zero
-			if Nak(resp) {
-				a.RawAddr.IP = net.IP{0xff, 0xff, 0xff, 0xff}
-				l.Debug().Msgf("broadcasting to %s (%s) (NAK)", a.RawAddr.IP, a.RawAddr.MAC)
-				return addr
-			}
+	case ipSet(req.ClientIPAddr):
+		// The client may be behind a router, which its message was sent from
+		to.IP = req.ClientIPAddr
+		l.Debug().Msgf("unicasting to ciaddr %s (%s)", to.IP, to.MAC)
 
-			if req.ClientIPAddr != nil && !req.ClientIPAddr.IsUnspecified() {
-				if Offer(resp) || Ack(resp) {
-					a.RawAddr.IP = req.ClientIPAddr
-					l.Debug().Msgf("unicasting to ciaddr %s (%s)", req.ClientIPAddr, a.RawAddr.MAC)
-					return a
-				}
-			}
+	case req.IsBroadcast():
+		to.IP, to.MAC = net.IPv4bcast.To4(), allHosts
+		l.Debug().Msg("broadcasting (broadcast bit set)")
 
-			if req.ClientIPAddr == nil || req.ClientIPAddr.IsUnspecified() {
-				if req.IsBroadcast() {
-					a.RawAddr.IP = net.IP{0xff, 0xff, 0xff, 0xff}
-					l.Debug().Msgf("broadcasting to %s (%s) (broadcast bit set)", a.RawAddr.IP, a.RawAddr.MAC)
-				} else {
-					a.RawAddr.IP = resp.YourIPAddr
-					l.Debug().Msgf("unicasting to yiaddr %s (%s)", a.RawAddr.IP, a.RawAddr.MAC)
-				}
+	case !isUnicastMAC(req.ClientHWAddr):
+		to.IP, to.MAC = net.IPv4bcast.To4(), allHosts
+		l.Debug().Msgf("broadcasting (can't unicast to hardware address %q)", req.ClientHWAddr)
 
-				return addr
-			}
-
-			l.Debug().Msgf("sending (unmodified) response to %s (%s)", a.RawAddr.IP, a.RawAddr.MAC)
-		} else {
-			l.Warn().Msgf("DHCP relay agents are not yet supported. giaddr=%s", req.GatewayIPAddr)
-			return addr
-		}
+	default:
+		to.IP, to.MAC = resp.YourIPAddr, req.ClientHWAddr
+		l.Debug().Msgf("unicasting to yiaddr %s (%s)", to.IP, to.MAC)
 	}
 
-	return addr
+	return to
+}
+
+// isUnicastMAC reports whether mac is the Ethernet address of a single host.
+func isUnicastMAC(mac net.HardwareAddr) bool {
+	return len(mac) == len(allHosts) && mac[0]&0x01 == 0
 }
 
 // Interface guards

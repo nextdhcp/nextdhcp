@@ -54,11 +54,15 @@ func TestServeLogsPanic(t *testing.T) {
 func TestUpdateConnectionAddresses(t *testing.T) {
 	var (
 		clientMAC = net.HardwareAddr{0x00, 0xaa, 0xbb, 0xcc, 0xdd, 0xee}
+		// the hardware address that the client's message was sent from, for
+		// example the one of a router that forwarded it
+		senderMAC = net.HardwareAddr{0x00, 0xaa, 0xbb, 0xcc, 0xdd, 0x01}
 		serverMAC = net.HardwareAddr{0x00, 0x11, 0x22, 0x33, 0x44, 0x55}
 		serverIP  = net.IP{10, 0, 0, 1}
 		ciaddr    = net.IP{10, 0, 0, 50}
 		yiaddr    = net.IP{10, 0, 0, 60}
 		broadcast = net.IP{255, 255, 255, 255}
+		allHosts  = net.HardwareAddr{0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
 	)
 
 	srv := &Server{
@@ -70,52 +74,69 @@ func TestUpdateConnectionAddresses(t *testing.T) {
 		request   dhcpv4.MessageType // a DHCPREQUEST if not set
 		response  dhcpv4.MessageType
 		ciaddr    net.IP
-		broadcast bool // the broadcast bit of the request
+		chaddr    net.HardwareAddr // the hardware address of the client if not set
+		broadcast bool             // the broadcast bit of the request
 		to        net.IP
+		toMAC     net.HardwareAddr
 	}{
+		// "the server unicasts DHCPOFFER and DHCPACK messages to the
+		// client's hardware address and 'yiaddr' address"
 		"offer": {
 			response: dhcpv4.MessageTypeOffer,
 			to:       yiaddr,
+			toMAC:    clientMAC,
 		},
+		// "the message SHOULD be sent as an IP broadcast using [...]
+		// 0xffffffff as the IP destination address and the link-layer
+		// broadcast address as the link-layer destination address"
 		"offer with broadcast bit": {
 			response:  dhcpv4.MessageTypeOffer,
 			broadcast: true,
 			to:        broadcast,
+			toMAC:     allHosts,
 		},
 		"ack": {
 			response: dhcpv4.MessageTypeAck,
 			to:       yiaddr,
+			toMAC:    clientMAC,
 		},
 		"ack with broadcast bit": {
 			response:  dhcpv4.MessageTypeAck,
 			broadcast: true,
 			to:        broadcast,
+			toMAC:     allHosts,
 		},
+		// a client that has an address may be behind a router
 		"ack of renewal": {
 			response: dhcpv4.MessageTypeAck,
 			ciaddr:   ciaddr,
 			to:       ciaddr,
+			toMAC:    senderMAC,
 		},
 		"ack of renewal with broadcast bit": {
 			response:  dhcpv4.MessageTypeAck,
 			ciaddr:    ciaddr,
 			broadcast: true,
 			to:        ciaddr,
+			toMAC:     senderMAC,
 		},
 		// a client in INIT-REBOOT or SELECTING state has no address yet
 		"nak": {
 			response: dhcpv4.MessageTypeNak,
 			to:       broadcast,
+			toMAC:    allHosts,
 		},
 		"nak with broadcast bit": {
 			response:  dhcpv4.MessageTypeNak,
 			broadcast: true,
 			to:        broadcast,
+			toMAC:     allHosts,
 		},
 		"nak of renewal": {
 			response: dhcpv4.MessageTypeNak,
 			ciaddr:   ciaddr,
 			to:       broadcast,
+			toMAC:    allHosts,
 		},
 		// the DHCPACK that answers a DHCPINFORM is sent directly to the
 		// address of the client (RFC 2131, section 4.3.5), and has no yiaddr
@@ -124,6 +145,7 @@ func TestUpdateConnectionAddresses(t *testing.T) {
 			response: dhcpv4.MessageTypeAck,
 			ciaddr:   ciaddr,
 			to:       ciaddr,
+			toMAC:    senderMAC,
 		},
 		"ack of inform with broadcast bit": {
 			request:   dhcpv4.MessageTypeInform,
@@ -131,6 +153,21 @@ func TestUpdateConnectionAddresses(t *testing.T) {
 			ciaddr:    ciaddr,
 			broadcast: true,
 			to:        ciaddr,
+			toMAC:     senderMAC,
+		},
+		// "If unicasting is not possible, the message MAY be sent as an IP
+		// broadcast"
+		"offer without hardware address": {
+			response: dhcpv4.MessageTypeOffer,
+			chaddr:   net.HardwareAddr{},
+			to:       broadcast,
+			toMAC:    allHosts,
+		},
+		"offer to a hardware address that isn't one of Ethernet": {
+			response: dhcpv4.MessageTypeOffer,
+			chaddr:   net.HardwareAddr{0, 1, 2, 3, 4, 5, 6, 7},
+			to:       broadcast,
+			toMAC:    allHosts,
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -139,8 +176,13 @@ func TestUpdateConnectionAddresses(t *testing.T) {
 				request = dhcpv4.MessageTypeRequest
 			}
 
+			chaddr := tc.chaddr
+			if chaddr == nil {
+				chaddr = clientMAC
+			}
+
 			modifiers := []dhcpv4.Modifier{
-				dhcpv4.WithHwAddr(clientMAC),
+				dhcpv4.WithHwAddr(chaddr),
 				dhcpv4.WithMessageType(request),
 			}
 			if tc.ciaddr != nil {
@@ -167,18 +209,22 @@ func TestUpdateConnectionAddresses(t *testing.T) {
 				srcIP = tc.ciaddr
 			}
 
-			addr := &socket.Addr{
-				RawAddr: socket.RawAddr{MAC: clientMAC, IP: srcIP, Port: dhcpv4.ClientPort},
-				Local:   socket.RawAddr{MAC: net.HardwareAddr{0xff, 0xff, 0xff, 0xff, 0xff, 0xff}, IP: broadcast, Port: dhcpv4.ServerPort},
+			received := socket.Addr{
+				RawAddr: socket.RawAddr{MAC: senderMAC, IP: srcIP, Port: dhcpv4.ClientPort},
+				Local:   socket.RawAddr{MAC: allHosts, IP: broadcast, Port: dhcpv4.ServerPort},
 			}
+			addr := received
 
-			to, ok := updateConnectionAddresses(context.Background(), addr, srv, req, resp).(*socket.Addr)
+			to, ok := updateConnectionAddresses(context.Background(), &addr, srv, req, resp).(*socket.Addr)
 			require.True(t, ok)
 
 			assert.Equal(t, tc.to.String(), to.IP.String(), "destination IP")
-			assert.Equal(t, clientMAC, to.MAC, "destination MAC")
+			assert.Equal(t, tc.toMAC, to.MAC, "destination MAC")
 			assert.Equal(t, serverIP.String(), to.Local.IP.String(), "source IP")
 			assert.Equal(t, serverMAC, to.Local.MAC, "source MAC")
+
+			// handlers may still use the address of the request
+			assert.Equal(t, received, addr)
 		})
 	}
 }
@@ -285,5 +331,75 @@ func TestAcknowledgeInform(t *testing.T) {
 				assert.Equal(t, tc.expected, net.IP(res.SubnetMask()).String())
 			}
 		})
+	}
+}
+
+// responseConn is a net.PacketConn that keeps the last response written to
+// it.
+type responseConn struct {
+	net.PacketConn
+	response []byte
+}
+
+func (c *responseConn) WriteTo(b []byte, _ net.Addr) (int, error) {
+	c.response = append([]byte(nil), b...)
+	return len(b), nil
+}
+
+// TestForbiddenOptions checks that a response has none of the options that
+// RFC 2131, table 3, keeps servers from sending, and the message type and
+// the server identifier that it must have, whatever a handler sets.
+func TestForbiddenOptions(t *testing.T) {
+	forbidden := []dhcpv4.Option{
+		dhcpv4.OptRequestedIPAddress(net.IP{10, 0, 0, 9}),
+		dhcpv4.OptParameterRequestList(dhcpv4.OptionRouter),
+		dhcpv4.OptMaxMessageSize(1500),
+		dhcpv4.OptClientIdentifier([]byte{0, 1, 2, 3}),
+		dhcpv4.OptServerIdentifier(net.IP{10, 0, 0, 9}),
+	}
+
+	for request, response := range map[dhcpv4.MessageType]dhcpv4.MessageType{
+		dhcpv4.MessageTypeDiscover: dhcpv4.MessageTypeOffer,
+		dhcpv4.MessageTypeRequest:  dhcpv4.MessageTypeAck,
+	} {
+		for name, clientID := range map[string][]byte{
+			"without client identifier": nil,
+			"with client identifier":    {0, 7, 8, 9},
+		} {
+			t.Run(request.String()+" "+name, func(t *testing.T) {
+				_, network, err := net.ParseCIDR("10.0.0.1/24")
+				require.NoError(t, err)
+
+				srv := &Server{IP: net.IP{10, 0, 0, 1}, Network: *network}
+				srv.buildMiddlewareChain(nil)
+				srv.chain = plugin.HandlerFunc(func(_ context.Context, _, res *dhcpv4.DHCPv4) error {
+					res.YourIPAddr = net.IP{10, 0, 0, 5}
+					res.UpdateOption(dhcpv4.OptMessageType(response))
+					for _, o := range forbidden {
+						res.UpdateOption(o)
+					}
+					return nil
+				})
+
+				req, err := dhcpv4.New(dhcpv4.WithMessageType(request), dhcpv4.WithHwAddr(net.HardwareAddr{0, 1, 2, 3, 4, 5}))
+				require.NoError(t, err)
+				if clientID != nil {
+					req.UpdateOption(dhcpv4.OptClientIdentifier(clientID))
+				}
+
+				conn := new(responseConn)
+				require.NoError(t, srv.serveDHCPv4(conn, req.ToBytes(), &net.UDPAddr{IP: net.IPv4zero, Port: dhcpv4.ClientPort}))
+
+				res, err := dhcpv4.FromBytes(conn.response)
+				require.NoError(t, err)
+
+				assert.Equal(t, response, res.MessageType())
+				assert.Equal(t, "10.0.0.1", res.ServerIdentifier().String())
+				assert.False(t, res.Options.Has(dhcpv4.OptionRequestedIPAddress))
+				assert.False(t, res.Options.Has(dhcpv4.OptionParameterRequestList))
+				assert.False(t, res.Options.Has(dhcpv4.OptionMaximumDHCPMessageSize))
+				assert.Equal(t, clientID, res.Options.Get(dhcpv4.OptionClientIdentifier))
+			})
+		}
 	}
 }

@@ -83,7 +83,7 @@ NextDHCP then stops serving and starts again with the new configuration, so the 
 - [**database**](./plugin/database) - the lease database to use. Defaults to the builtin [bbolt](https://github.com/etcd-io/bbolt)
 - [**ifname**](./plugin/ifname) - sets the network interface a given subnet should be served on
 - [**lease**](./plugin/lease) - configures the lease time
-- [**nextserver**](./plugin/nextserver) - advertise a TFTP boot server
+- [**nextserver**](./plugin/nextserver) - advertise a TFTP boot server. Without it, clients that get the name of a boot file are told to boot from NextDHCP's own host
 - [**bootfile**](./plugin/bootfile) - set the boot file for network-booting (PXE) clients, separately for BIOS and UEFI
 - [**option**](./plugin/option) - configure any DHCP options
 - [**ranges**](./plugin/ranges) - lease IP addresses from pre-defined IP ranges
