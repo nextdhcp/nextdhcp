@@ -210,3 +210,83 @@ func TestRebootingClientWarning(t *testing.T) {
 	assert.Equal(t, "00:aa:bb:cc:dd:01", warnings[0]["hwaddr"])
 	assert.Equal(t, "not answering the DHCPREQUEST of rebooting client 00:aa:bb:cc:dd:01 for IP 127.0.0.100: the server has no record of the client, which another DHCP server may have leased the address to", warnings[0]["message"])
 }
+
+// TestRebindingClient checks how the server answers the DHCPREQUEST that a
+// client broadcasts to any server to extend its lease, as the one that leased
+// it the address doesn't answer. The server extends the lease if it leases the
+// address, but should not refuse it without accurate information, as the
+// address may be leased by another server (RFC 2131, section 3.2).
+func TestRebindingClient(t *testing.T) {
+	var (
+		ctx    = context.Background()
+		client = net.HardwareAddr{0x00, 0xaa, 0xbb, 0xcc, 0xdd, 0x01}
+		other  = lease.NewClient(net.HardwareAddr{0x00, 0xaa, 0xbb, 0xcc, 0xdd, 0x02})
+
+		inRange = net.IP{127, 0, 0, 100}
+		outside = net.IP{127, 0, 0, 77} // for example of the range of another server
+	)
+
+	for name, tc := range map[string]struct {
+		leases   map[string]lease.Client // by their addresses
+		ciaddr   net.IP
+		expected dhcpv4.MessageType // none if the server must not answer
+	}{
+		"its lease": {
+			leases:   map[string]lease.Client{inRange.String(): lease.NewClient(client)},
+			ciaddr:   inRange,
+			expected: dhcpv4.MessageTypeAck,
+		},
+		"free address of a range": {
+			ciaddr:   inRange,
+			expected: dhcpv4.MessageTypeAck,
+		},
+		"address that the server doesn't lease": {
+			ciaddr: outside,
+		},
+
+		// the information of the server is accurate
+		"lease of another client": {
+			leases:   map[string]lease.Client{inRange.String(): other},
+			ciaddr:   inRange,
+			expected: dhcpv4.MessageTypeNak,
+		},
+		"another address than its lease": {
+			leases:   map[string]lease.Client{inRange.String(): lease.NewClient(client)},
+			ciaddr:   outside,
+			expected: dhcpv4.MessageTypeNak,
+		},
+		"address of another network": {
+			ciaddr:   net.IP{10, 0, 0, 5},
+			expected: dhcpv4.MessageTypeNak,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			logged := logtest.Capture(t)
+			conn := newFakeConn()
+			db := startAppWithConn(t, servingDhcpfile, conn).Servers[0].Database
+
+			for ip, cli := range tc.leases {
+				_, err := db.Lease(ctx, net.ParseIP(ip).To4(), cli, time.Hour, true)
+				require.NoError(t, err)
+			}
+
+			request := renewRequest(t, client, tc.ciaddr)
+			addr := frameAddr(client, tc.ciaddr, net.IPv4bcast)
+
+			if tc.expected == dhcpv4.MessageTypeNone {
+				logged.Messages(t)
+				conn.ignoredAddr(t, request, addr)
+				assert.Len(t, find(logged.Messages(t), "not answering the DHCPREQUEST of rebinding client 00:aa:bb:cc:dd:01 for IP 127.0.0.77"), 1)
+
+				// but it refuses a client that takes it for its server
+				nak, _ := conn.exchangeAddr(t, request, frameAddr(client, tc.ciaddr, net.IP{127, 0, 0, 1}))
+				assert.Equal(t, dhcpv4.MessageTypeNak, nak.MessageType())
+
+				return
+			}
+
+			resp, _ := conn.exchangeAddr(t, request, addr)
+			assert.Equal(t, tc.expected, resp.MessageType())
+		})
+	}
+}

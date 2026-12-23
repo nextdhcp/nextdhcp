@@ -69,6 +69,15 @@ func ipSet(ip net.IP) bool {
 	return ip != nil && !ip.IsUnspecified()
 }
 
+// Extending checks if msg is the DHCPREQUEST of a client that extends its
+// lease, in the RENEWING or the REBINDING state: it names no server and has
+// the address of the lease as client IP address, not as requested IP address
+// (RFC 2131, section 4.3.2). A client sends it to the server that leased it
+// the address, and broadcasts it to all servers if that doesn't answer.
+func Extending(msg *dhcpv4.DHCPv4) bool {
+	return Request(msg) && !ipSet(msg.ServerIdentifier()) && !ipSet(msg.RequestedIPAddress()) && ipSet(msg.ClientIPAddr)
+}
+
 // SetSubnetMask sets the subnet mask of the response res to mask if the
 // client asks for it with req, unless a handler already set one, like the
 // option plugin, whose configured value must be used (RFC 2131, section

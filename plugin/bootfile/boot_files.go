@@ -92,8 +92,23 @@ func (p *Plugin) Name() string {
 	return "bootfile"
 }
 
+// pxeOptions are the options that all packets of PXE clients and of the servers
+// they boot from have (RFC 4578, section 2).
+var pxeOptions = []dhcpv4.OptionCode{
+	dhcpv4.OptionClientSystemArchitectureType,
+	dhcpv4.OptionClientNetworkInterfaceIdentifier,
+	dhcpv4.OptionClientMachineIdentifier,
+}
+
 // ServeDHCP handle dhcp request
 func (p *Plugin) ServeDHCP(ctx context.Context, req, res *dhcpv4.DHCPv4) error {
+	// only PXE clients send them
+	for _, code := range pxeOptions {
+		if value := req.Options.Get(code); value != nil {
+			res.UpdateOption(dhcpv4.OptGeneric(code, value))
+		}
+	}
+
 	bootFile, err := p.GetBootFileOpt(ctx, req, res)
 	if err != nil && err != errNoClientARCH {
 		return err

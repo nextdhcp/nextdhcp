@@ -51,3 +51,42 @@ func TestBootfileServeDHCP(t *testing.T) {
 		})
 	}
 }
+
+// TestPXEOptions checks that the response to a network-booting client has the
+// options with its architecture, its network interface and its machine
+// identifier, which RFC 4578, section 2, has all packets of PXE clients and
+// servers have, and that other clients don't get them.
+func TestPXEOptions(t *testing.T) {
+	p := &Plugin{Bootfile: map[BootMode]string{UEFI: "bootx64.efi"}}
+	p.Wrap(test.NoOpHandler)
+
+	options := map[dhcpv4.OptionCode][]byte{
+		dhcpv4.OptionClientSystemArchitectureType:     {0, 7},
+		dhcpv4.OptionClientNetworkInterfaceIdentifier: {1, 3, 16},
+		dhcpv4.OptionClientMachineIdentifier:          append([]byte{0}, make([]byte, 16)...),
+	}
+
+	for name, pxe := range map[string]bool{"PXE client": true, "other client": false} {
+		t.Run(name, func(t *testing.T) {
+			req, err := dhcpv4.NewDiscovery(net.HardwareAddr{0x00, 0xaa, 0xbb, 0xcc, 0xdd, 0xee})
+			require.NoError(t, err)
+			if pxe {
+				for code, value := range options {
+					req.UpdateOption(dhcpv4.OptGeneric(code, value))
+				}
+			}
+
+			res, err := dhcpv4.NewReplyFromRequest(req)
+			require.NoError(t, err)
+			require.NoError(t, p.ServeDHCP(context.Background(), req, res))
+
+			for code, value := range options {
+				if pxe {
+					assert.Equal(t, value, res.Options.Get(code), code)
+				} else {
+					assert.False(t, res.Options.Has(code), code)
+				}
+			}
+		})
+	}
+}

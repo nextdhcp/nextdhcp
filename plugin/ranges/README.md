@@ -40,6 +40,10 @@ case for every client that reboots after the leases were lost, for example after
 or reloaded its configuration with the `memory` database driver. A client that asks for an address
 of another network is always refused.
 
+If the DHCP server of a client doesn't answer when the client renews its lease, the client asks all servers to
+extend it. NextDHCP extends the lease if the address is one of the ranges and free, but it doesn't refuse an
+address that it doesn't lease itself, as another DHCP server may have leased it to the client.
+
 A client releases its address with a DHCPRELEASE message. A client that finds that another device on
 the network already uses the address it was given declines it with a DHCPDECLINE message. The address is
 then not leased to any client for an hour, and NextDHCP logs a warning, as the other device may have the

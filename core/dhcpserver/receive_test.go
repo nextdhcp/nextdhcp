@@ -39,7 +39,7 @@ func renewRequest(t *testing.T, client net.HardwareAddr, ip net.IP) *dhcpv4.DHCP
 // refusing the clients of another DHCP server would end their leases.
 func TestDestination(t *testing.T) {
 	client := net.HardwareAddr{0x00, 0xaa, 0xbb, 0xcc, 0xdd, 0x01}
-	src := net.IP{127, 0, 0, 77}
+	src := net.IP{127, 0, 0, 100}
 
 	useHostAddresses(t, net.IP{127, 0, 0, 1}, net.IP{10, 0, 0, 1}, net.IP{10, 66, 0, 1})
 
@@ -74,13 +74,13 @@ func TestDestination(t *testing.T) {
 }
 `)["127.0.0.1"]
 
-			// the server doesn't lease the address, so it would refuse to
-			// extend a lease of it
+			// the server extends the lease, as the address is free in its
+			// range
 			renew := renewRequest(t, client, src)
 
 			if tc.answered {
-				nak, _ := conn.exchangeAddr(t, renew, frameAddr(client, src, tc.dst))
-				assert.Equal(t, dhcpv4.MessageTypeNak, nak.MessageType())
+				ack, _ := conn.exchangeAddr(t, renew, frameAddr(client, src, tc.dst))
+				assert.Equal(t, dhcpv4.MessageTypeAck, ack.MessageType())
 			} else {
 				conn.ignoredAddr(t, renew, frameAddr(client, src, tc.dst))
 			}
