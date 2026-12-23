@@ -9,6 +9,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/google/gopacket/layers"
 	"github.com/insomniacslk/dhcp/dhcpv4"
 	"github.com/mdlayher/packet"
 	interfaces "github.com/nextdhcp/nextdhcp/core/utils/iface"
@@ -17,9 +18,7 @@ import (
 
 var (
 	rawListenPacket = func(iface *net.Interface) (net.PacketConn, error) {
-		// TODO(ppacher): use the BPF filter support to drop not-DHCP related
-		// packets
-		return packet.Listen(iface, packet.Raw, 0x800, nil)
+		return listenPacket(iface, layers.EthernetTypeIPv4, dhcpFilter...)
 	}
 
 	udpListenPacket = func(ip net.IP, port int) (net.PacketConn, error) {

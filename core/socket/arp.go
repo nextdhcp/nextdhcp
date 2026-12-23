@@ -22,7 +22,7 @@ var (
 	// through and reads ARP packets from. Tests replace it so they don't need
 	// raw sockets.
 	arpListenPacket = func(iface *net.Interface) (net.PacketConn, error) {
-		return packet.Listen(iface, packet.Raw, int(layers.EthernetTypeARP), nil)
+		return listenPacket(iface, layers.EthernetTypeARP, accept)
 	}
 
 	// arpRequests is how many ARP requests ProbeARP sends, arpInterval
