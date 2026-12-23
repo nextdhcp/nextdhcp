@@ -181,9 +181,9 @@ func (a *staticAddress) refuseOthers(ctx context.Context, cli lease.Client) erro
 // if cli is set. It fails with lease.ErrAddressReserved while another client
 // has a lease of it that hasn't expired, or while the address is declined,
 // and removes other leases and reservations of other clients of the address,
-// which they don't use. A lease
-// that cli has with the client identifier it sends, from before the address
-// was reserved, isn't the one of another client, and is removed too.
+// which they don't use. A lease that cli has with the client identifier it
+// sends, from before the address was reserved, isn't the one of another
+// client, and is removed too.
 func (a *staticAddress) prepare(ctx context.Context, cli *lease.Client) error {
 	existing, leased, expiration, err := a.db.store.FindByIP(ctx, a.r.IP)
 	switch {

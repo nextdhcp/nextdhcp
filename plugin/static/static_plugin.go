@@ -143,8 +143,8 @@ func (s *Plugin) refuseStaticOfOther(ctx context.Context, req, res *dhcpv4.DHCPv
 
 // inUse reports whether the static IP address ip of cli is still leased to
 // another client, which may use it until that lease ends, or was declined by
-// cli, as another device uses it, unless handOver ends that. If the database fails to tell, the client gets its
-// address.
+// cli, as another device uses it, unless handOver ends that. If the database
+// fails to tell, the client gets its address.
 func (s *Plugin) inUse(ctx context.Context, ip net.IP, cli lease.Client) bool {
 	err := s.Config.Database.Reserve(ctx, ip, cli)
 	if errors.Is(err, lease.ErrAddressReserved) && s.handOver(ctx, ip, cli) {

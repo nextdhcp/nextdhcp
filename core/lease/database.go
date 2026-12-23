@@ -102,9 +102,9 @@ type StaticReserver interface {
 	// made again whenever the database is opened. Release succeeds for
 	// a statically reserved IP address, removing other clients' stored
 	// leases and reservations of it but not the static reservation, and
-	// its client's lease only if that client is given. Given a client, Release fails, like for any
-	// other address, if the stored lease or reservation belongs to
-	// another client. DeleteReservation fails with
+	// its client's lease only if that client is given. Given a client,
+	// Release fails, like for any other address, if the stored lease or
+	// reservation belongs to another client. DeleteReservation fails with
 	// ErrStaticReservation, and ReservedAddresses returns static
 	// reservations without an expiration time. ReserveStatic fails if r
 	// has an expiration time, or if the IP address or the client
