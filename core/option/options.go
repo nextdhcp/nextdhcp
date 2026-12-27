@@ -26,6 +26,7 @@ var (
 		"nameserver":        dhcpv4.OptionDomainNameServer,
 		"ntp-server":        dhcpv4.OptionNTPServers,
 		"server-identifier": dhcpv4.OptionServerIdentifier,
+		"tftp-server-addr":  dhcpv4.OptionTFTPServerAddress,
 
 		// IP options
 		"broadcast-address": dhcpv4.OptionBroadcastAddress,
@@ -50,6 +51,7 @@ var (
 		"nameserver":        list(IPListOption),
 		"ntp-server":        list(IPListOption),
 		"server-identifier": list(IPListOption),
+		"tftp-server-addr":  list(IPListOption),
 
 		// IP options
 		"broadcast-address": single(IPOption),
@@ -79,24 +81,37 @@ func StringListOption(s []string) (dhcpv4.OptionValue, error) {
 	return dhcpv4.Strings(s), nil
 }
 
-// IPOption converts the given string into a DHCPv4 option value
-func IPOption(s string) (dhcpv4.OptionValue, error) {
-	ip := net.ParseIP(s)
+// parseIPv4 parses the IPv4 address s. DHCPv4 options have no encoding for
+// other addresses, so an option with one would be sent without its value.
+func parseIPv4(s string) (net.IP, error) {
+	ip := net.ParseIP(s).To4()
 	if ip == nil {
-		return nil, fmt.Errorf("invalid IP address")
+		return nil, fmt.Errorf("%q is not an IPv4 address", s)
+	}
+
+	return ip, nil
+}
+
+// IPOption converts the given string into a DHCPv4 option value. It fails if
+// the string isn't an IPv4 address.
+func IPOption(s string) (dhcpv4.OptionValue, error) {
+	ip, err := parseIPv4(s)
+	if err != nil {
+		return nil, err
 	}
 
 	return dhcpv4.IP(ip), nil
 }
 
-// IPListOption converts the given string slice into a DHCPv4 option value
+// IPListOption converts the given string slice into a DHCPv4 option value. It
+// fails if one of the strings isn't an IPv4 address.
 func IPListOption(s []string) (dhcpv4.OptionValue, error) {
 	ips := make([]net.IP, 0, len(s))
 
 	for _, i := range s {
-		ip := net.ParseIP(i)
-		if ip == nil {
-			return nil, fmt.Errorf("invalid IP address")
+		ip, err := parseIPv4(i)
+		if err != nil {
+			return nil, err
 		}
 
 		ips = append(ips, ip)
@@ -141,7 +156,7 @@ func ParseKnown(name string, values []string) (dhcpv4.OptionCode, dhcpv4.OptionV
 		}
 
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, fmt.Errorf("option %s: %w", name, err)
 		}
 
 		return code, val, nil

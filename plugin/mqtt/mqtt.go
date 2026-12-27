@@ -12,6 +12,7 @@ import (
 	"github.com/nextdhcp/nextdhcp/core/dhcpserver"
 	"github.com/nextdhcp/nextdhcp/core/log"
 	"github.com/nextdhcp/nextdhcp/core/matcher"
+	"github.com/nextdhcp/nextdhcp/core/replacer"
 	"github.com/nextdhcp/nextdhcp/plugin"
 	"github.com/rs/zerolog"
 )
@@ -71,6 +72,10 @@ func (m *mqttPlugin) ServeDHCP(ctx context.Context, req *dhcpv4.DHCPv4, resp *dh
 	if err != nil && err != dhcpserver.ErrNoResponse {
 		return err
 	}
+
+	// The messages may have the address the client gets. The server may still
+	// change the response while they are published
+	ctx = replacer.WithResponse(ctx, req, resp)
 
 	for _, cfg := range m.configs {
 		// a configuration without topic only configures a connection for

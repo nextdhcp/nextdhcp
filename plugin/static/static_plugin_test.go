@@ -159,6 +159,54 @@ func TestStaticStoresLease(t *testing.T) {
 	}
 }
 
+// failingLease is a lease database whose Lease fails.
+type failingLease struct {
+	*storage.Database
+}
+
+func (failingLease) Lease(context.Context, net.IP, lease.Client, time.Duration, bool) (time.Duration, error) {
+	return 0, assert.AnError
+}
+
+// TestStaticLeaseTime checks that a client is told a lease time with its
+// address, which the DHCPOFFER and the DHCPACK must have (RFC 2131, table 3),
+// also if none is configured and if storing the lease fails.
+func TestStaticLeaseTime(t *testing.T) {
+	mac := net.HardwareAddr{0x00, 0xaa, 0xbb, 0xcc, 0xdd, 0xee}
+
+	for name, failing := range map[string]bool{"stored": false, "not stored": true} {
+		t.Run(name, func(t *testing.T) {
+			srv := test.NewServer(t)
+			if failing {
+				srv.Database = failingLease{srv.Database.(*storage.Database)}
+			}
+
+			p := &Plugin{Addresses: map[string]net.IP{mac.String(): {127, 0, 0, 50}}}
+			require.NoError(t, p.Provision(dhcpserver.WithServer(test.NewContext(t), srv)))
+			p.Wrap(test.ErrorHandler)
+
+			for _, mt := range []dhcpv4.MessageType{dhcpv4.MessageTypeDiscover, dhcpv4.MessageTypeRequest} {
+				for configured, expected := range map[time.Duration]time.Duration{0: time.Hour, 5 * time.Minute: 5 * time.Minute} {
+					req, err := dhcpv4.NewDiscovery(mac,
+						dhcpv4.WithMessageType(mt),
+						dhcpv4.WithOption(dhcpv4.OptRequestedIPAddress(net.IP{127, 0, 0, 50})),
+					)
+					require.NoError(t, err)
+					res, err := dhcpv4.NewReplyFromRequest(req)
+					require.NoError(t, err)
+					if configured != 0 {
+						res.UpdateOption(dhcpv4.OptIPAddressLeaseTime(configured))
+					}
+
+					require.NoError(t, p.ServeDHCP(context.Background(), req, res))
+					assert.Equal(t, "127.0.0.50", res.YourIPAddr.String())
+					assert.Equal(t, expected, res.IPAddressLeaseTime(0), mt)
+				}
+			}
+		})
+	}
+}
+
 // TestStaticAddressInUse checks that a client is served by the next handler
 // while its static address is still leased to another client, and gets its
 // static address once that lease ends.
@@ -309,8 +357,8 @@ func TestStaticAddressHandedOver(t *testing.T) {
 				}
 
 				var asked []string
-				srv.ProbeAddress = func(_ context.Context, ip net.IP) (bool, error) {
-					asked = append(asked, ip.String())
+				srv.ProbeAddress = func(_ context.Context, ip net.IP, cli lease.Client) (bool, error) {
+					asked = append(asked, ip.String()+" for "+cli.HwAddr.String())
 					return probe.used, probe.err
 				}
 
@@ -329,7 +377,7 @@ func TestStaticAddressHandedOver(t *testing.T) {
 				require.NoError(t, err)
 				require.NoError(t, p.ServeDHCP(ctx, req, res))
 
-				assert.Equal(t, []string{"127.0.0.50"}, asked)
+				assert.Equal(t, []string{"127.0.0.50 for " + mac.String()}, asked)
 
 				leases, err := srv.Database.Leases(ctx)
 				require.NoError(t, err)

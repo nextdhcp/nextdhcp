@@ -8,7 +8,8 @@ import (
 )
 
 type serverNamePlugin struct {
-	// ServerName is the server host name set on responses.
+	// ServerName is the server host name set on responses. It has at most
+	// 63 characters.
 	ServerName string `json:"server_name,omitempty"`
 
 	next plugin.Handler

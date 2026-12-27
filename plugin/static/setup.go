@@ -60,6 +60,12 @@ func (s *Plugin) Provision(ctx caddy.Context) error {
 			return fmt.Errorf("no IP address configured for client %s", key)
 		}
 
+		// The client can't use another address with the subnet mask it gets.
+		// The lease database refuses addresses that aren't IPv4 ones
+		if network := s.Config.Network; ip.To4() != nil && !network.Contains(ip) {
+			return fmt.Errorf("static IP %s of client %s is not part of the subnet %s of the server", ip, mac, network.String())
+		}
+
 		if _, ok := addresses[mac.String()]; ok {
 			return fmt.Errorf("static IP address has already been configured for client %s", mac)
 		}

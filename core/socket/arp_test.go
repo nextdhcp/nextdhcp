@@ -3,6 +3,7 @@ package socket
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"sync"
@@ -15,11 +16,13 @@ import (
 	interfaces "github.com/nextdhcp/nextdhcp/core/utils/iface"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/net/bpf"
 )
 
 var (
 	serverMAC = net.HardwareAddr{0x00, 0x00, 0x00, 0x00, 0x00, 0x01}
 	deviceMAC = net.HardwareAddr{0x00, 0x00, 0x00, 0x00, 0x00, 0x02}
+	clientMAC = net.HardwareAddr{0x00, 0x00, 0x00, 0x00, 0x00, 0x03}
 )
 
 func TestARPRequest(t *testing.T) {
@@ -40,9 +43,10 @@ func TestARPRequest(t *testing.T) {
 	assert.Equal(t, []byte{10, 0, 0, 10}, frame[38:42])
 
 	// the frame comes from the server
-	sender, ok := arpSender(frame)
+	mac, ip, ok := arpSender(frame)
 	require.True(t, ok)
-	assert.Equal(t, net.IP{10, 0, 0, 1}, sender)
+	assert.Equal(t, serverMAC, mac)
+	assert.Equal(t, net.IP{10, 0, 0, 1}, ip)
 }
 
 func TestARPRequestInvalid(t *testing.T) {
@@ -80,21 +84,22 @@ func arpFrame(t *testing.T, operation uint16, mac net.HardwareAddr, ip net.IP) [
 }
 
 func TestARPSender(t *testing.T) {
-	sender, ok := arpSender(arpFrame(t, layers.ARPReply, deviceMAC, net.IP{10, 0, 0, 10}))
+	mac, ip, ok := arpSender(arpFrame(t, layers.ARPReply, deviceMAC, net.IP{10, 0, 0, 10}))
 	require.True(t, ok)
-	assert.Equal(t, net.IP{10, 0, 0, 10}, sender)
+	assert.Equal(t, deviceMAC, mac)
+	assert.Equal(t, net.IP{10, 0, 0, 10}, ip)
 
 	// not ARP
 	udp, err := PreparePacket(deviceMAC, net.IP{10, 0, 0, 10}, serverMAC, net.IP{10, 0, 0, 1}, []byte("payload"))
 	require.NoError(t, err)
-	_, ok = arpSender(udp)
+	_, _, ok = arpSender(udp)
 	assert.False(t, ok)
 
 	// truncated
-	_, ok = arpSender(arpFrame(t, layers.ARPReply, deviceMAC, net.IP{10, 0, 0, 10})[:30])
+	_, _, ok = arpSender(arpFrame(t, layers.ARPReply, deviceMAC, net.IP{10, 0, 0, 10})[:30])
 	assert.False(t, ok)
 
-	_, ok = arpSender(nil)
+	_, _, ok = arpSender(nil)
 	assert.False(t, ok)
 }
 
@@ -107,8 +112,9 @@ type arpRead struct {
 // deadline is the read of a fakeARPConn whose read deadline passes.
 var deadline = arpRead{err: &net.OpError{Op: "read", Net: "packet", Err: os.ErrDeadlineExceeded}}
 
-// fakeARPConn stands in for the ARP socket. Its reads return reads, in order,
-// and then pass their deadline.
+// fakeARPConn stands in for the ARP socket, and is part of echoConn, which
+// stands in for the ICMP socket. Its reads return reads, in order, and then
+// pass their deadline.
 type fakeARPConn struct {
 	mu       sync.Mutex
 	reads    []arpRead
@@ -158,7 +164,7 @@ func (c *fakeARPConn) SetReadDeadline(time.Time) error  { return nil }
 func (c *fakeARPConn) SetWriteDeadline(time.Time) error { return nil }
 
 // stubARPListener makes ProbeARP use conn, and returns the interfaces it was
-// opened on.
+// opened on, and the addresses it was opened for.
 func stubARPListener(t *testing.T, conn net.PacketConn, err error) *[]string {
 	t.Helper()
 
@@ -166,8 +172,8 @@ func stubARPListener(t *testing.T, conn net.PacketConn, err error) *[]string {
 	t.Cleanup(func() { arpListenPacket = orig })
 
 	var opened []string
-	arpListenPacket = func(iface *net.Interface) (net.PacketConn, error) {
-		opened = append(opened, iface.Name)
+	arpListenPacket = func(iface *net.Interface, ip net.IP) (net.PacketConn, error) {
+		opened = append(opened, fmt.Sprintf("%s for %s", iface.Name, ip))
 		return conn, err
 	}
 
@@ -191,11 +197,11 @@ func TestProbeARP(t *testing.T) {
 		}}
 		opened := stubARPListener(t, conn, nil)
 
-		used, err := ProbeARP(ctx, iface, serverIP, ip)
+		used, err := ProbeARP(ctx, iface, serverIP, ip, clientMAC)
 		require.NoError(t, err)
 		assert.True(t, used)
 
-		assert.Equal(t, []string{"eth0"}, *opened)
+		assert.Equal(t, []string{"eth0 for 10.0.0.10"}, *opened)
 		assert.Equal(t, [][]byte{request}, conn.written)
 		assert.Equal(t, []net.Addr{&packet.Addr{HardwareAddr: ethernetBroadcast}}, conn.to)
 		assert.True(t, conn.closed)
@@ -208,7 +214,7 @@ func TestProbeARP(t *testing.T) {
 		}}
 		stubARPListener(t, conn, nil)
 
-		used, err := ProbeARP(ctx, iface, serverIP, ip)
+		used, err := ProbeARP(ctx, iface, serverIP, ip, clientMAC)
 		require.NoError(t, err)
 		assert.True(t, used)
 		assert.Len(t, conn.written, 2)
@@ -221,7 +227,28 @@ func TestProbeARP(t *testing.T) {
 		}}
 		stubARPListener(t, conn, nil)
 
-		used, err := ProbeARP(ctx, iface, serverIP, ip)
+		used, err := ProbeARP(ctx, iface, serverIP, ip, clientMAC)
+		require.NoError(t, err)
+		assert.True(t, used)
+	})
+
+	t.Run("answered by the client", func(t *testing.T) {
+		// it may still use the address, for example after it was restarted
+		reply := arpRead{frame: arpFrame(t, layers.ARPReply, clientMAC, net.IP{10, 0, 0, 10})}
+
+		conn := &fakeARPConn{reads: []arpRead{reply, reply}}
+		stubARPListener(t, conn, nil)
+
+		used, err := ProbeARP(ctx, iface, serverIP, ip, clientMAC)
+		require.NoError(t, err)
+		assert.False(t, used)
+		assert.Len(t, conn.written, probeRequests)
+
+		// but another device may use it too
+		conn = &fakeARPConn{reads: []arpRead{reply, {frame: arpFrame(t, layers.ARPReply, deviceMAC, net.IP{10, 0, 0, 10})}}}
+		stubARPListener(t, conn, nil)
+
+		used, err = ProbeARP(ctx, iface, serverIP, ip, clientMAC)
 		require.NoError(t, err)
 		assert.True(t, used)
 	})
@@ -233,7 +260,7 @@ func TestProbeARP(t *testing.T) {
 		}}
 		stubARPListener(t, conn, nil)
 
-		used, err := ProbeARP(ctx, iface, serverIP, ip)
+		used, err := ProbeARP(ctx, iface, serverIP, ip, clientMAC)
 		require.NoError(t, err)
 		assert.False(t, used)
 
@@ -246,7 +273,7 @@ func TestProbeARP(t *testing.T) {
 		conn := &fakeARPConn{reads: []arpRead{{err: errors.New("read failed")}}}
 		stubARPListener(t, conn, nil)
 
-		_, err := ProbeARP(ctx, iface, serverIP, ip)
+		_, err := ProbeARP(ctx, iface, serverIP, ip, clientMAC)
 		assert.ErrorContains(t, err, "read failed")
 		assert.True(t, conn.closed)
 	})
@@ -255,14 +282,14 @@ func TestProbeARP(t *testing.T) {
 		conn := &fakeARPConn{writeErr: errors.New("write failed")}
 		stubARPListener(t, conn, nil)
 
-		_, err := ProbeARP(ctx, iface, serverIP, ip)
+		_, err := ProbeARP(ctx, iface, serverIP, ip, clientMAC)
 		assert.ErrorContains(t, err, "write failed")
 	})
 
 	t.Run("listen error", func(t *testing.T) {
 		stubARPListener(t, nil, errors.New("operation not permitted"))
 
-		_, err := ProbeARP(ctx, iface, serverIP, ip)
+		_, err := ProbeARP(ctx, iface, serverIP, ip, clientMAC)
 		assert.ErrorContains(t, err, "operation not permitted")
 	})
 
@@ -273,7 +300,7 @@ func TestProbeARP(t *testing.T) {
 		ctx, cancel := context.WithCancel(ctx)
 		cancel()
 
-		_, err := ProbeARP(ctx, iface, serverIP, ip)
+		_, err := ProbeARP(ctx, iface, serverIP, ip, clientMAC)
 		assert.ErrorIs(t, err, context.Canceled)
 		assert.Empty(t, conn.written)
 	})
@@ -284,10 +311,10 @@ func TestProbeARP(t *testing.T) {
 
 		// the context is canceled while ProbeARP waits for answers to its
 		// last request, so it doesn't decide that no device uses ip
-		conn := &cancelingARPConn{fakeARPConn: &fakeARPConn{}, cancelAfter: arpRequests, cancel: cancel}
+		conn := &cancelingARPConn{fakeARPConn: &fakeARPConn{}, cancelAfter: probeRequests, cancel: cancel}
 		stubARPListener(t, conn, nil)
 
-		_, err := ProbeARP(ctx, iface, serverIP, ip)
+		_, err := ProbeARP(ctx, iface, serverIP, ip, clientMAC)
 		assert.ErrorIs(t, err, context.Canceled)
 	})
 
@@ -296,7 +323,7 @@ func TestProbeARP(t *testing.T) {
 		// shows: it doesn't answer its own requests
 		opened := stubARPListener(t, &fakeARPConn{}, nil)
 
-		used, err := ProbeARP(ctx, iface, serverIP, serverIP)
+		used, err := ProbeARP(ctx, iface, serverIP, serverIP, clientMAC)
 		require.NoError(t, err)
 		assert.True(t, used)
 		assert.Empty(t, *opened)
@@ -305,7 +332,7 @@ func TestProbeARP(t *testing.T) {
 	t.Run("not IPv4", func(t *testing.T) {
 		opened := stubARPListener(t, &fakeARPConn{}, nil)
 
-		_, err := ProbeARP(ctx, iface, serverIP, net.ParseIP("fd00::1"))
+		_, err := ProbeARP(ctx, iface, serverIP, net.ParseIP("fd00::1"), clientMAC)
 		assert.Error(t, err)
 		assert.Empty(t, *opened)
 	})
@@ -345,4 +372,30 @@ func TestUsedByHost(t *testing.T) {
 
 	assert.True(t, usedByHost(lo, src, loopback))
 	assert.False(t, usedByHost(lo, src, unassigned))
+}
+
+// TestARPFilter checks that the socket of a probe only gets the ARP packets
+// that the address it asks about sends: each new client is probed for, so
+// the socket of each probe would get the requests of all others otherwise.
+func TestARPFilter(t *testing.T) {
+	vm, err := bpf.NewVM(arpFilter(net.ParseIP("10.0.0.10")))
+	require.NoError(t, err)
+
+	request, err := arpRequest(serverMAC, net.IP{10, 0, 0, 1}, net.IP{10, 0, 0, 10})
+	require.NoError(t, err)
+
+	for name, tc := range map[string]struct {
+		frame  []byte
+		passes bool
+	}{
+		"reply":                    {arpFrame(t, layers.ARPReply, deviceMAC, net.IP{10, 0, 0, 10}), true},
+		"request from the address": {arpFrame(t, layers.ARPRequest, deviceMAC, net.IP{10, 0, 0, 10}), true},
+		"another address":          {arpFrame(t, layers.ARPReply, deviceMAC, net.IP{10, 0, 0, 11}), false},
+		"request for the address":  {request, false},
+		"truncated":                {request[:20], false},
+	} {
+		n, err := vm.Run(tc.frame)
+		require.NoError(t, err, name)
+		assert.Equal(t, tc.passes, n > 0, name)
+	}
 }

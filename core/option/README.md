@@ -7,6 +7,7 @@ NextDHCP include the `core/option` package that contains a list of well-known op
 | router                 | IP-List              |
 | nameserver             | IP-List              |
 | ntp-server             | IP-List              |
+| tftp-server-addr       | IP-List              |
 | server-identifier      | IP-List              |
 | broadcast-address      | IP                   |
 | requested-ip           | IP                   |

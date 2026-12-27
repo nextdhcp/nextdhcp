@@ -35,6 +35,17 @@ type (
 	}
 )
 
+// expirationSeconds returns the time t in the whole seconds that entries are
+// stored with. It rounds up, so that no lease expires before the client is
+// told that it does.
+func expirationSeconds(t time.Time) int64 {
+	if t.Nanosecond() > 0 {
+		return t.Unix() + 1
+	}
+
+	return t.Unix()
+}
+
 // Close closes the bbolt database and releases its file lock
 func (s *Storage) Close() error {
 	return s.db.Close()
@@ -59,7 +70,7 @@ func (s *Storage) Create(ctx context.Context, ip net.IP, clientID lease.ClientID
 		}
 
 		e := entry{
-			Expires:  expiration.Unix(),
+			Expires:  expirationSeconds(expiration),
 			ClientID: string(clientID),
 			Leased:   leased,
 		}
@@ -121,7 +132,7 @@ func (s *Storage) Update(ctx context.Context, ip net.IP, clientID lease.ClientID
 
 		e := entry{
 			ClientID: string(clientID),
-			Expires:  expiration.Unix(),
+			Expires:  expirationSeconds(expiration),
 			Leased:   leased,
 		}
 		blob, err := json.Marshal(e)

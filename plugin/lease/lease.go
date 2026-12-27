@@ -21,7 +21,7 @@ func init() {
 
 type leaseTimePlugin struct {
 	// LeaseTime is the lease time offered to clients, unless a handler before
-	// this one already set it.
+	// this one already set it. It is required, and at least a second.
 	LeaseTime caddy.Duration `json:"lease_time,omitempty"`
 
 	next plugin.Handler
@@ -75,8 +75,8 @@ func (p *leaseTimePlugin) UnmarshalCaddyfile(c *caddyfile.Dispenser) error {
 			return c.SyntaxErr("a duration, like 1h or 1d")
 		}
 
-		if !leaseTimeInRange(d) {
-			return c.Errf("lease time %s out of range", c.Val())
+		if err := checkLeaseTime(d); err != nil {
+			return c.WrapErr(err)
 		}
 
 		p.LeaseTime = caddy.Duration(d)
@@ -88,17 +88,18 @@ func (p *leaseTimePlugin) UnmarshalCaddyfile(c *caddyfile.Dispenser) error {
 // Validate checks the lease time of a JSON config like UnmarshalCaddyfile
 // checks the one of a Dhcpfile.
 func (p *leaseTimePlugin) Validate() error {
-	if d := time.Duration(p.LeaseTime); !leaseTimeInRange(d) {
-		return fmt.Errorf("lease time %s out of range", d)
+	return checkLeaseTime(time.Duration(p.LeaseTime))
+}
+
+// checkLeaseTime returns an error if d isn't in the range of the lease time
+// option, which holds an unsigned 32 bit number of seconds, or if clients
+// would be told that they have a lease of no time.
+func checkLeaseTime(d time.Duration) error {
+	if d < time.Second || d/time.Second > math.MaxUint32 {
+		return fmt.Errorf("lease time %s is out of range: it must be from 1 to %d seconds", d, uint32(math.MaxUint32))
 	}
 
 	return nil
-}
-
-// leaseTimeInRange reports whether d fits into the lease time option, which
-// holds an unsigned 32 bit number of seconds.
-func leaseTimeInRange(d time.Duration) bool {
-	return d >= 0 && d/time.Second <= math.MaxUint32
 }
 
 // Interface guards

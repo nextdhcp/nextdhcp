@@ -11,7 +11,8 @@ import (
 func ToString(code dhcpv4.OptionCode, data []byte, vendorDecoder dhcpv4.OptionDecoder) string {
 	var d dhcpv4.OptionDecoder
 	switch code {
-	case dhcpv4.OptionRouter, dhcpv4.OptionDomainNameServer, dhcpv4.OptionNTPServers, dhcpv4.OptionServerIdentifier:
+	case dhcpv4.OptionRouter, dhcpv4.OptionDomainNameServer, dhcpv4.OptionNTPServers, dhcpv4.OptionServerIdentifier,
+		dhcpv4.OptionTFTPServerAddress:
 		d = &dhcpv4.IPs{}
 
 	case dhcpv4.OptionBroadcastAddress, dhcpv4.OptionRequestedIPAddress:

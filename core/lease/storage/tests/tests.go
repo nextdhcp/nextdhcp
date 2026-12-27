@@ -104,7 +104,7 @@ func Run(t *testing.T, factory StorageFactory, teardown TeardownFunc) {
 		_, leased, expiresAt, err := instance.FindByID(ctx, "client-1")
 		assert.NoError(t, err)
 		assert.False(t, leased)
-		assert.Equal(t, expires.Unix(), expiresAt.Unix())
+		assert.WithinDuration(t, expires, expiresAt, time.Second)
 		assert.Equal(t, 2, count())
 
 		// IP and clientID must match for the update
@@ -121,6 +121,28 @@ func Run(t *testing.T, factory StorageFactory, teardown TeardownFunc) {
 		err = instance.Update(ctx, net.IP{10, 0, 0, 2}, "client-2", false, expires)
 		assert.Error(t, err)
 		assert.Equal(t, 2, count())
+	})
+
+	t.Run("Expiration", func(t *testing.T) {
+		// an entry must not expire earlier than it should, as the client is
+		// told that it has its lease until then, also if the implementation
+		// only stores whole seconds
+		for _, fraction := range []time.Duration{0, 1, time.Millisecond, 999 * time.Millisecond} {
+			expires := time.Now().Truncate(time.Second).Add(time.Minute + fraction)
+
+			require.NoError(t, instance.Update(ctx, net.IP{10, 0, 0, 1}, "client-1", true, expires))
+			_, _, expiresAt, err := instance.FindByID(ctx, "client-1")
+			require.NoError(t, err)
+			assert.False(t, expiresAt.Before(expires), "%s expires at %s", expires, expiresAt)
+			assert.WithinDuration(t, expires, expiresAt, time.Second)
+
+			require.NoError(t, instance.Create(ctx, net.IP{10, 0, 0, 4}, "client-4", true, expires))
+			_, _, expiresAt, err = instance.FindByIP(ctx, net.IP{10, 0, 0, 4})
+			require.NoError(t, err)
+			assert.False(t, expiresAt.Before(expires), "%s expires at %s", expires, expiresAt)
+			assert.WithinDuration(t, expires, expiresAt, time.Second)
+			require.NoError(t, instance.Delete(ctx, net.IP{10, 0, 0, 4}, "client-4"))
+		}
 	})
 
 	t.Run("Delete", func(t *testing.T) {

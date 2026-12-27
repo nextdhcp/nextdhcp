@@ -76,8 +76,8 @@ func (a *excludedAddress) refuse(ctx context.Context, cli lease.Client) error {
 	l := dhcpLog.With(ctx, a.db.l)
 	id := idOf(cli)
 
-	// Database refuses clients without hardware address, whose empty client
-	// ID would delete the entry of any client
+	// Database refuses clients without ID, which would delete the entry of
+	// any client
 	switch err := a.db.store.Delete(ctx, a.ip, id); {
 	case err == nil:
 		l.Info().Msgf("removed lease or reservation of IP %s for client %s: %s", a.ip, id, a.reason)
@@ -94,6 +94,17 @@ func (a *excludedAddress) reserve(ctx context.Context, cli lease.Client) error {
 
 func (a *excludedAddress) leaseTo(ctx context.Context, cli lease.Client, _ time.Duration, _ bool) (time.Duration, error) {
 	return 0, a.refuse(ctx, cli)
+}
+
+// release removes the lease or reservation of cli, or any if cli is nil. It
+// isn't kept on record, as the client can't get the address again.
+func (a *excludedAddress) release(ctx context.Context, cli *lease.Client) error {
+	var id lease.ClientID
+	if cli != nil {
+		id = idOf(*cli)
+	}
+
+	return a.db.store.Delete(ctx, a.ip, id)
 }
 
 // decline removes the lease or reservation of cli, which gives the address

@@ -14,6 +14,7 @@ import (
 	"github.com/nextdhcp/nextdhcp/core/dhcpserver"
 	"github.com/nextdhcp/nextdhcp/core/log"
 	"github.com/nextdhcp/nextdhcp/core/matcher"
+	"github.com/nextdhcp/nextdhcp/core/replacer"
 	"github.com/nextdhcp/nextdhcp/plugin"
 	"github.com/rs/zerolog"
 )
@@ -131,6 +132,10 @@ func (g *gotifyPlugin) ServeDHCP(ctx context.Context, req, res *dhcpv4.DHCPv4) e
 	if err != nil && err != dhcpserver.ErrNoResponse {
 		return err
 	}
+
+	// The notifications may have the address the client gets. The server
+	// may still change the response while they are prepared
+	ctx = replacer.WithResponse(ctx, req, res)
 
 	// kick of notifications in dedicated go routines
 	g.wg.Add(len(g.notifications))

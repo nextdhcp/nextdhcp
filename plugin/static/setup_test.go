@@ -30,15 +30,15 @@ func makeStaticPlugin(t *testing.T, input string) (*Plugin, error) {
 }
 
 func TestStaticPluginSetup(t *testing.T) {
-	static, err := makeStaticPlugin(t, "static 00:aa:bb:cc:dd:ee 10.0.0.1")
+	static, err := makeStaticPlugin(t, "static 00:aa:bb:cc:dd:ee 127.0.0.51")
 	assert.NoError(t, err)
 	assert.Len(t, static.Addresses, 1)
-	assert.True(t, static.Addresses["00:aa:bb:cc:dd:ee"].Equal(net.IP{10, 0, 0, 1}))
+	assert.True(t, static.Addresses["00:aa:bb:cc:dd:ee"].Equal(net.IP{127, 0, 0, 51}))
 
 	_, err = makeStaticPlugin(t, "static 00:aa:bb:cc:dd:ee")
 	assert.Error(t, err)
 
-	_, err = makeStaticPlugin(t, "static 00:aa:bb:cc 10.0.0.1")
+	_, err = makeStaticPlugin(t, "static 00:aa:bb:cc 127.0.0.51")
 	assert.Error(t, err)
 
 	_, err = makeStaticPlugin(t, "static 00:aa:bb:cc:dd:ee 10.0")
@@ -46,21 +46,32 @@ func TestStaticPluginSetup(t *testing.T) {
 
 	// the error names the client that has the address already
 	cfg := `
-	static 00:aa:bb:cc:dd:ee 10.0.0.1
-	static 00:bb:cc:dd:ee:ff 10.0.0.1
+	static 00:aa:bb:cc:dd:ee 127.0.0.51
+	static 00:bb:cc:dd:ee:ff 127.0.0.51
 	`
 	_, err = makeStaticPlugin(t, cfg)
-	assert.EqualError(t, err, "IP 10.0.0.1 already used for client 00:aa:bb:cc:dd:ee")
+	assert.EqualError(t, err, "IP 127.0.0.51 already used for client 00:aa:bb:cc:dd:ee")
 
 	cfg = `
-	static 00:aa:bb:cc:dd:ee 10.0.0.1
-	static 00:aa:bb:cc:dd:ee 10.0.0.2
+	static 00:aa:bb:cc:dd:ee 127.0.0.51
+	static 00:aa:bb:cc:dd:ee 127.0.0.52
 	`
 	_, err = makeStaticPlugin(t, cfg)
 	assert.Error(t, err)
 
 	_, err = makeStaticPlugin(t, "static 00:aa:bb:cc:dd:ee fd00::1")
 	assert.ErrorContains(t, err, "failed to reserve static IP fd00::1 for client 00:aa:bb:cc:dd:ee: invalid IP address: fd00::1 is not an IPv4 address")
+}
+
+// TestStaticAddressOutsideSubnet checks that a static address must be part of
+// the subnet that the server serves: the client can't use another one, as it
+// gets the subnet mask of the server and reaches neither the server nor its
+// router with it.
+func TestStaticAddressOutsideSubnet(t *testing.T) {
+	for _, ip := range []string{"10.0.0.1", "126.255.255.255", "128.0.0.1"} {
+		_, err := makeStaticPlugin(t, "static 00:bb:cc:dd:ee:ff 127.0.0.51\nstatic 00:aa:bb:cc:dd:ee "+ip)
+		assert.ErrorContains(t, err, "static IP "+ip+" of client 00:aa:bb:cc:dd:ee is not part of the subnet 127.0.0.0/8 of the server")
+	}
 }
 
 // TestStaticPluginReservesAddresses checks that the addresses are reserved in
