@@ -296,6 +296,28 @@ func TestOfferNotSelected(t *testing.T) {
 	})
 }
 
+// TestOfferNotSelectedKeepsAddress checks that a client whose lease expired or
+// was released still gets that address when it returns, also if it selected the
+// offer of another server in between (RFC 2131, section 4.3.1).
+func TestOfferNotSelectedKeepsAddress(t *testing.T) {
+	client := net.HardwareAddr{0x00, 0xaa, 0xbb, 0xcc, 0xdd, 0x01}
+	previous := net.IP{127, 0, 0, 150}
+
+	conn := newFakeConn()
+	db := startAppWithConn(t, servingDhcpfile, conn).Servers[0].Database
+	_, err := db.Lease(context.Background(), previous, lease.NewClient(client), -time.Minute, true)
+	require.NoError(t, err)
+
+	discover := message(t, dhcpv4.MessageTypeDiscover, client)
+	assert.Equal(t, previous.String(), conn.exchange(t, discover).YourIPAddr.String())
+
+	other := selectRequest(t, client, net.IP{127, 0, 0, 9})
+	other.UpdateOption(dhcpv4.OptServerIdentifier(net.IP{127, 0, 0, 3}))
+	conn.ignored(t, other)
+
+	assert.Equal(t, previous.String(), conn.exchange(t, discover).YourIPAddr.String())
+}
+
 // TestRefusalLogged checks that the log tells which client has the address
 // that another client is refused.
 func TestRefusalLogged(t *testing.T) {

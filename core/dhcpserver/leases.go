@@ -75,7 +75,9 @@ func (s *Server) keepFromClients(ctx context.Context, ip net.IP, cli lease.Clien
 // withdrawOffer frees the address that the server offered to the client that
 // sent req, a DHCPREQUEST that selects the offer of another server: the
 // client declined the one of this server (RFC 2131, section 3.1). The address
-// of a lease that the client has isn't freed.
+// of a lease that the client has isn't freed. The freed one stays on record for
+// the client, like that of an offer that expired: it may be the address that
+// the client had before, which it gets again if no other client got it.
 func (s *Server) withdrawOffer(ctx context.Context, req *dhcpv4.DHCPv4) {
 	finder, ok := s.Database.(lease.ClientFinder)
 	if !ok {
@@ -87,7 +89,7 @@ func (s *Server) withdrawOffer(ctx context.Context, req *dhcpv4.DHCPv4) {
 
 	for _, r := range records {
 		if !r.Leased && r.Expires != nil && time.Now().Before(*r.Expires) {
-			err = errors.Join(err, s.Database.DeleteReservation(ctx, r.IP, &cli))
+			err = errors.Join(err, s.Database.Release(ctx, r.IP, &cli))
 		}
 	}
 
