@@ -174,8 +174,8 @@ func (s *Plugin) lease(ctx context.Context, ip net.IP, cli lease.Client, leaseTi
 
 // handOver ends another client's lease of the static IP address ip of cli, or
 // what is left of the time that it isn't leased after cli declined it, which
-// keeps cli from getting the address, if no other device on the subnet uses
-// the address anymore, for example because cli replaced the device that had
+// keeps cli from getting the address, if no device on the subnet uses the
+// address anymore, for example because cli replaced the device that had
 // it, and reports whether it did. It keeps the lease if it can't tell
 // whether a device uses the address.
 func (s *Plugin) handOver(ctx context.Context, ip net.IP, cli lease.Client) bool {

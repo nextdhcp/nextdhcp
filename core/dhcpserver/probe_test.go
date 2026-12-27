@@ -22,12 +22,13 @@ var (
 	otherClient = net.HardwareAddr{0x00, 0xaa, 0xbb, 0xcc, 0xdd, 0x02}
 )
 
-// asks returns what a prober is asked before client is offered each of the
-// addresses 127.0.0.<host>.
-func asks(client net.HardwareAddr, hosts ...string) []string {
+// asks returns what a prober is asked before a client is offered each of the
+// addresses 127.0.0.<host>, if the answers of the hardware address ignored
+// don't count. That's nil unless the client asks for the address.
+func asks(ignored net.HardwareAddr, hosts ...string) []string {
 	var questions []string
 	for _, host := range hosts {
-		questions = append(questions, "127.0.0."+host+" by 127.0.0.1 for "+client.String())
+		questions = append(questions, "127.0.0."+host+" by 127.0.0.1 for "+ignored.String())
 	}
 
 	return questions
@@ -47,7 +48,7 @@ func TestUsedAddress(t *testing.T) {
 
 	logged.Messages(t)
 	conn.leaseAddress(t, probeClient, "127.0.0.101")
-	assert.Equal(t, asks(probeClient, "100", "101"), p.questions())
+	assert.Equal(t, asks(nil, "100", "101"), p.questions())
 
 	warnings := find(logged.Messages(t), "not offering IP 127.0.0.100 to 00:aa:bb:cc:dd:01: another device on the network uses it, so it isn't leased until ")
 	require.Len(t, warnings, 1)
@@ -55,7 +56,7 @@ func TestUsedAddress(t *testing.T) {
 
 	// the server doesn't ask again
 	conn.ignored(t, message(t, dhcpv4.MessageTypeDiscover, otherClient))
-	assert.Equal(t, append(asks(probeClient, "100", "101"), asks(otherClient, "102")...), p.questions())
+	assert.Equal(t, append(asks(nil, "100", "101"), asks(nil, "102")...), p.questions())
 	assert.Len(t, find(logged.Messages(t), "no IP address of the ranges"), 1)
 
 	conn.ignored(t, message(t, dhcpv4.MessageTypeDiscover, otherClient))
@@ -89,7 +90,7 @@ func TestProbedAddresses(t *testing.T) {
 	}{
 		"new address": {
 			offered: first,
-			asked:   asks(probeClient, "100"),
+			asked:   asks(nil, "100"),
 		},
 		"address it asks for": {
 			requested: second,
@@ -159,6 +160,34 @@ func TestProbedAddresses(t *testing.T) {
 	}
 }
 
+// TestProbeSharedHardwareAddress checks that the server finds a device that uses
+// an address also if it has the hardware address of the client, like another
+// container on the same host. Only if the client asks for the address itself,
+// it's the client that still has it, for example as it was restarted.
+func TestProbeSharedHardwareAddress(t *testing.T) {
+	for name, tc := range map[string]struct {
+		requested net.IP
+		offered   string
+	}{
+		"new address":         {nil, "127.0.0.101"},
+		"another address":     {net.IP{127, 0, 0, 77}, "127.0.0.101"},
+		"address it asks for": {net.IP{127, 0, 0, 100}, "127.0.0.100"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			useProber(t, &prober{used: []string{"127.0.0.100"}, mac: probeClient})
+			conn := startApp(t, smallRangeDhcpfile)
+
+			discover, err := dhcpv4.NewDiscovery(probeClient, dhcpv4.WithOption(dhcpv4.OptClientIdentifier([]byte("\x00container"))))
+			require.NoError(t, err)
+			if tc.requested != nil {
+				discover.UpdateOption(dhcpv4.OptRequestedIPAddress(tc.requested))
+			}
+
+			assert.Equal(t, tc.offered, conn.exchange(t, discover).YourIPAddr.String())
+		})
+	}
+}
+
 // TestProbeFails checks that a client is offered an address although the
 // server fails to check whether a device uses it.
 func TestProbeFails(t *testing.T) {
@@ -194,8 +223,8 @@ func TestProbeDisabled(t *testing.T) {
 	t.Run("static address", func(t *testing.T) {
 		conn := startApp(t, fmt.Sprintf(dhcpfile, database, "static 00:aa:bb:cc:dd:01 127.0.0.100"))
 		conn.leaseAddress(t, probeClient, "127.0.0.101")
-		assert.Equal(t, asks(probeClient, "100"), p.questions()[:1])
-		assert.NotContains(t, p.questions(), asks(probeClient, "101")[0])
+		assert.Equal(t, asks(nil, "100"), p.questions()[:1])
+		assert.NotContains(t, p.questions(), asks(nil, "101")[0])
 	})
 }
 
@@ -237,7 +266,7 @@ func TestProbeCopies(t *testing.T) {
 			t.Fatal("server didn't respond")
 		}
 	}
-	assert.Equal(t, asks(probeClient, "100", "101"), p.questions())
+	assert.Equal(t, asks(nil, "100", "101"), p.questions())
 }
 
 // TestStopEndsChecks checks that a server that stops doesn't wait until it

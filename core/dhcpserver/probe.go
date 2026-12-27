@@ -44,11 +44,26 @@ func checkContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	}
 }
 
-// CheckUnused reports whether no device on the subnet but the client cli uses
-// ip, a new address that a handler reserved for cli to offer it. Servers
-// should check that before they offer it (RFC 2131, sections 2.2 and 3.1),
-// which takes about a second if no device uses the address. It's asked for
-// with ARP, or pinged if this host isn't on the subnet.
+// ignoredDevice returns the hardware address of the device whose answers don't
+// count when the server asks whether a device uses ip, which cli may get. It's
+// the one of cli if it asks for ip itself, as it may still have the address
+// from before. Otherwise there's none: it's more likely another device with
+// the same hardware address that answers, like another container on the same
+// host, see also lease.Client.RequestedIP.
+func ignoredDevice(ip net.IP, cli lease.Client) net.HardwareAddr {
+	if ip.Equal(cli.RequestedIP) {
+		return cli.HwAddr
+	}
+
+	return nil
+}
+
+// CheckUnused reports whether no device on the subnet uses ip, a new address
+// that a handler reserved for the client cli to offer it. Servers should check
+// that before they offer it (RFC 2131, sections 2.2 and 3.1), which takes
+// about a second if no device uses the address. It's asked for with ARP, or
+// pinged if this host isn't on the subnet. An answer of cli to ARP doesn't
+// count if it asks for the address itself, see ignoredDevice.
 //
 // If a device uses the address, for example as it's configured with it, the
 // address isn't leased for a while, like one that a client declined. The
@@ -90,7 +105,7 @@ func (s *Server) CheckUnused(ctx context.Context, ip net.IP, cli lease.Client) b
 	return false
 }
 
-// isUsed reports whether a device on the subnet other than cli uses ip. An
+// isUsed reports whether a device on the subnet uses ip, which cli may get. An
 // answer to a ping doesn't tell which device sent it, so one of cli counts.
 func (s *Server) isUsed(ctx context.Context, ip net.IP, cli lease.Client) (bool, error) {
 	if s.ProbeAddress == nil {

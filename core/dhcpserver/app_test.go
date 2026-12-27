@@ -1,6 +1,7 @@
 package dhcpserver_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -36,16 +37,19 @@ func TestMain(m *testing.M) {
 
 // prober tells servers whether a device uses the addresses they ask about.
 type prober struct {
-	used []string      // the addresses that a device uses
-	err  error         // the error to fail with instead
-	wait chan struct{} // answers wait until it's closed, unless it's nil
+	used []string         // the addresses that a device uses
+	mac  net.HardwareAddr // the hardware address of that device, if it matters
+	err  error            // the error to fail with instead
+	wait chan struct{}    // answers wait until it's closed, unless it's nil
 
 	mu    sync.Mutex
 	asked []string // see questions
 }
 
 func (p *prober) probe(_ context.Context, _ *net.Interface, ip, addr net.IP, client net.HardwareAddr) (bool, error) {
-	return p.answer(fmt.Sprintf("%s by %s for %s", addr, ip, client), addr)
+	used, err := p.answer(fmt.Sprintf("%s by %s for %s", addr, ip, client), addr)
+
+	return used && (p.mac == nil || !bytes.Equal(p.mac, client)), err
 }
 
 func (p *prober) ping(_ context.Context, addr net.IP) (bool, error) {
@@ -66,8 +70,8 @@ func (p *prober) answer(question string, addr net.IP) (bool, error) {
 }
 
 // questions returns the addresses p was asked about, with the address of the
-// server and the hardware address of the client whose answers don't count, or
-// that they were pinged.
+// server and the hardware address whose answers don't count, or that they were
+// pinged.
 func (p *prober) questions() []string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -801,7 +805,7 @@ func TestStaticAddressHandedOver(t *testing.T) {
 		conn := startApp(t, fmt.Sprintf(dhcpfile, database, servers[1].after))
 
 		conn.leaseAddress(t, newClient, "127.0.0.10")
-		assert.Equal(t, []string{"127.0.0.10 by 127.0.0.1 for 00:aa:bb:cc:dd:02"}, p.questions())
+		assert.Equal(t, []string{"127.0.0.10 by 127.0.0.1 for "}, p.questions())
 
 		// the old client gets another address
 		assert.Equal(t, dhcpv4.MessageTypeNak, conn.renew(t, oldClient, static).MessageType())
@@ -823,7 +827,7 @@ func TestStaticAddressHandedOver(t *testing.T) {
 
 		// the new client is moved to its static address
 		assert.Equal(t, dhcpv4.MessageTypeNak, conn.renew(t, newClient, net.IP{127, 0, 0, 11}).MessageType())
-		assert.Equal(t, []string{"127.0.0.10 by 127.0.0.1 for 00:aa:bb:cc:dd:02"}, p.questions())
+		assert.Equal(t, []string{"127.0.0.10 by 127.0.0.1 for "}, p.questions())
 		conn.leaseAddress(t, newClient, "127.0.0.10")
 
 		// and the address it had is free again

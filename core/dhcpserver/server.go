@@ -76,13 +76,13 @@ type Server struct {
 	// reservations. It is opened when the server is provisioned.
 	Database lease.Database `json:"-"`
 
-	// ProbeAddress reports whether a device on the subnet uses ip, other than
-	// the client cli. Plugins ask it before they give cli an address that, as
-	// far as the lease database knows, another client may still use. It is
-	// set when the server is provisioned, and asks with ARP, see
-	// socket.ProbeARP. It is nil if this host isn't on the subnet, which ARP
-	// doesn't reach then. Plugins assume that the address is in use if
-	// ProbeAddress is nil or fails.
+	// ProbeAddress reports whether a device on the subnet uses ip. The client
+	// cli doesn't count if it asks for ip itself. Plugins ask ProbeAddress
+	// before they give cli an address that, as far as the lease database
+	// knows, another client may still use. It is set when the server is
+	// provisioned, and asks with ARP, see socket.ProbeARP. It is nil if this
+	// host isn't on the subnet, which ARP doesn't reach then. Plugins assume
+	// that the address is in use if ProbeAddress is nil or fails.
 	ProbeAddress func(ctx context.Context, ip net.IP, cli lease.Client) (bool, error) `json:"-"`
 
 	peers   []*Server // all servers of the app, including this one
@@ -127,7 +127,7 @@ func (s *Server) Provision(ctx caddy.Context) error {
 			ctx, cancel := checkContext(ctx)
 			defer cancel()
 
-			return probeAddress(ctx, &s.iface, s.IP, ip, cli.HwAddr)
+			return probeAddress(ctx, &s.iface, s.IP, ip, ignoredDevice(ip, cli))
 		}
 	}
 
