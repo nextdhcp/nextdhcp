@@ -401,18 +401,18 @@ func (db *Database) dropExpired(ctx context.Context, ip net.IP, id lease.ClientI
 	return db.deleteEntry(ctx, other, id)
 }
 
-// takeOver removes the expired lease or reservation of ip for the client
-// existing, so that the client id can get the address. Storages can't change
-// the client of an entry. It keeps the expired entry, and fails with
-// ErrDuplicateClientID, if the client id can't get the address anyway, as it
-// has another one.
+// takeOver removes the lease or reservation of ip for the client existing,
+// which expired or keeps a declined address from being leased, so that the
+// client id can get the address. Storages can't change the client of an entry.
+// It keeps the entry, and fails with ErrDuplicateClientID, if the client id
+// can't get the address anyway, as it has another one.
 func (db *Database) takeOver(ctx context.Context, ip net.IP, existing, id lease.ClientID) error {
 	if err := db.dropExpired(ctx, ip, id); err != nil {
 		return err
 	}
 
 	l := dhcpLog.With(ctx, db.l)
-	l.Debug().Msgf("removing expired entry of IP %s for client %s", ip, existing)
+	l.Debug().Msgf("removing entry of IP %s for client %s", ip, existing)
 
 	return db.deleteEntry(ctx, ip, existing)
 }
@@ -538,15 +538,23 @@ func (a *storedAddress) leaseTo(ctx context.Context, cli lease.Client, leaseTime
 			return remaining, nil
 		}
 
-		// IP address already leased for a different client
-		// we must not overwrite it if it's still valid
-		if time.Now().Before(expiration) {
+		switch {
+		case renew && existing == declinedID(ip):
+			// A client that renews its lease already uses the address, so
+			// it's the device that the address was declined for
+			l.Info().Msgf("IP %s was declined, but client %s already uses it", ip, id)
+
+		case time.Now().Before(expiration):
+			// IP address already leased for a different client
+			// we must not overwrite it if it's still valid
 			l.Debug().Msgf("IP %s already leased for client %s", ip.String(), existing)
 			return 0, lease.ErrAddressReserved
+
+		default:
+			// IP lease already expired so we can take it over
+			l.Info().Msgf("IP %s entry for client %s expired, overwritting (leased = %v)", ip, existing, leased)
 		}
 
-		// IP lease already expired so we can take it over
-		l.Info().Msgf("IP %s entry for client %s expired, overwritting (leased = %v)", ip, existing, leased)
 		if err := db.takeOver(ctx, ip, existing, id); err != nil {
 			return 0, err
 		}

@@ -131,8 +131,10 @@ type Decliner interface {
 	// Decline keeps the IP address from being leased or reserved to any
 	// client until the given time, as cli, which has a lease or
 	// reservation of it, found that another device on the network uses
-	// it. The lease or reservation of cli is removed, as cli gives the
-	// address up. Decline fails if the address isn't leased or reserved
+	// it. Only a client that renews its lease of the address gets it: it
+	// already uses the address, so it's that device, whose lease the
+	// database doesn't know. The lease or reservation of cli is removed,
+	// as cli gives the address up. Decline fails if the address isn't leased or reserved
 	// to cli. If it's statically reserved for cli, the static reservation
 	// is kept, so cli gets the address again once the time passed, or
 	// once Release is called for the address without a client, as no

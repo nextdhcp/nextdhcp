@@ -15,7 +15,9 @@ import (
 
 // declineTime is how long an IP address that another device uses isn't leased,
 // as a client declined it or as the server found out itself. The device may
-// have it configured, so other clients would find it in use too.
+// have it configured, so other clients would find it in use too. If the device
+// is a client whose lease the server doesn't know, it gets the address when it
+// renews the lease.
 const declineTime = time.Hour
 
 // release serves req, a DHCPRELEASE that no handler served: the client's

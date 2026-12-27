@@ -903,6 +903,53 @@ func TestDecline(t *testing.T) {
 	})
 }
 
+// TestDeclineRenewed checks that a client that renews its lease of a declined
+// IP address gets it: it's the device that uses the address, whose lease the
+// database doesn't know. No other client gets it, before or after that.
+func TestDeclineRenewed(t *testing.T) {
+	ctx := context.Background()
+	ip, otherIP := net.IP{10, 0, 0, 1}, net.IP{10, 0, 0, 2}
+	client := func(i byte) lease.Client {
+		return lease.Client{HwAddr: net.HardwareAddr{0x00, 0x00, 0x00, 0x00, 0x00, i}}
+	}
+	declines, user, stranger, busy := client(1), client(2), client(3), client(4)
+
+	forEachDriver(t, func(t *testing.T, store storage.LeaseStorage) {
+		db := storage.NewDatabase(store)
+		_, err := db.Lease(ctx, otherIP, busy, time.Hour, false)
+		require.NoError(t, err)
+		require.NoError(t, db.Reserve(ctx, ip, declines))
+		require.NoError(t, db.Decline(ctx, ip, declines, time.Now().Add(time.Hour)))
+
+		refused := func(cli lease.Client, renew bool) {
+			t.Helper()
+
+			assert.ErrorIs(t, db.Reserve(ctx, ip, cli), lease.ErrAddressReserved)
+			_, err := db.Lease(ctx, ip, cli, time.Hour, renew)
+			assert.ErrorIs(t, err, lease.ErrAddressReserved)
+		}
+
+		// a client that doesn't have the address yet
+		refused(user, false)
+
+		// a client that has a lease of another address doesn't use this one,
+		// and the address stays declined
+		_, err = db.Lease(ctx, ip, busy, time.Hour, true)
+		assert.Error(t, err)
+		refused(stranger, false)
+
+		leaseTime, err := db.Lease(ctx, ip, user, 2*time.Hour, true)
+		require.NoError(t, err)
+		assert.Equal(t, 2*time.Hour, leaseTime)
+		assert.Equal(t, lease.HardwareAddrID(user.HwAddr), owner(t, store, ip))
+
+		// now it's a lease like any other
+		refused(stranger, true)
+		_, err = db.Lease(ctx, ip, user, time.Hour, true)
+		assert.NoError(t, err)
+	})
+}
+
 // TestDeclineExpires checks that a declined IP address is leased again once
 // the given time passed.
 func TestDeclineExpires(t *testing.T) {

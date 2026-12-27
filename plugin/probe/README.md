@@ -18,8 +18,8 @@ a warning, offers the client another address, and doesn't lease the used one for
 should have one outside of the ranges.
 
 The device may also be a client whose lease NextDHCP doesn't know, for example because another DHCP server leased it the
-address before, or because the leases of the `memory` database driver were lost. If it renews its lease in this hour, it's
-refused, and gets another address.
+address before, or because the leases of the `memory` database driver were lost. It keeps the address when it renews its
+lease. If it reboots before that, it may get another one in this hour, as it doesn't use the address then.
 
 If no device uses the address, the check takes about a second, which a new client waits longer for its address. A client
 that gets the address that it has or had before doesn't wait, as NextDHCP only checks an address before it offers it to

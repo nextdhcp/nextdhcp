@@ -55,9 +55,10 @@ directive turns it off.
 
 A client releases its address with a DHCPRELEASE message. A client that finds that another device on
 the network already uses the address it was given declines it with a DHCPDECLINE message. The address is
-then not leased to any client for an hour, and NextDHCP logs a warning, as the other device may have the
-address configured: give that device an address outside the ranges. Only the client that has the
-address can release or decline it.
+then not leased to another client for an hour, and NextDHCP logs a warning, as the other device may have the
+address configured: give that device an address outside the ranges. If it's a client whose lease NextDHCP
+doesn't know, it keeps the address when it renews the lease. Only the client that has the address can
+release or decline it.
 
 ## Syntax
 

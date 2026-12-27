@@ -67,6 +67,57 @@ func TestUsedAddress(t *testing.T) {
 	assert.Equal(t, dhcpv4.MessageTypeNak, nak.MessageType())
 }
 
+// TestUsedAddressRenewed checks that a client that uses an address keeps it if
+// it renews its lease, although the server doesn't know the lease and found
+// out that a device uses the address when it was about to offer it to another
+// client. That's the case for example after another DHCP server was replaced.
+// A client that doesn't say that it uses the address doesn't get it.
+func TestUsedAddressRenewed(t *testing.T) {
+	user := net.HardwareAddr{0x00, 0xaa, 0xbb, 0xcc, 0xdd, 0x03}
+	used := net.IP{127, 0, 0, 100}
+	server := net.IP{127, 0, 0, 1}
+
+	discover, err := dhcpv4.NewDiscovery(user, dhcpv4.WithOption(dhcpv4.OptRequestedIPAddress(used)))
+	require.NoError(t, err)
+
+	for name, tc := range map[string]struct {
+		request  *dhcpv4.DHCPv4
+		dst      net.IP
+		response dhcpv4.MessageType // none if the server must not answer
+		ip       string
+	}{
+		"renews":    {renewRequest(t, user, used), server, dhcpv4.MessageTypeAck, "127.0.0.100"},
+		"rebinds":   {renewRequest(t, user, used), net.IPv4bcast, dhcpv4.MessageTypeAck, "127.0.0.100"},
+		"discovers": {discover, net.IPv4bcast, dhcpv4.MessageTypeOffer, "127.0.0.102"},
+		"selects":   {selectRequest(t, user, used), net.IPv4bcast, dhcpv4.MessageTypeNak, "0.0.0.0"},
+		"reboots":   {rebootRequest(t, user, used), net.IPv4bcast, dhcpv4.MessageTypeNone, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			useProber(t, &prober{used: []string{used.String()}})
+			conn := startApp(t, smallRangeDhcpfile)
+			conn.leaseAddress(t, probeClient, "127.0.0.101")
+
+			addr := frameAddr(user, tc.request.ClientIPAddr, tc.dst)
+			if tc.response == dhcpv4.MessageTypeNone {
+				conn.ignoredAddr(t, tc.request, addr)
+				return
+			}
+
+			response, _ := conn.exchangeAddr(t, tc.request, addr)
+			assert.Equal(t, tc.response, response.MessageType())
+			assert.Equal(t, tc.ip, response.YourIPAddr.String())
+
+			// the address of the user isn't leased to another client, also if
+			// that says that it uses it
+			if tc.response == dhcpv4.MessageTypeAck {
+				assert.Equal(t, time.Hour, response.IPAddressLeaseTime(0))
+				assert.Equal(t, dhcpv4.MessageTypeNak, conn.renew(t, otherClient, used).MessageType())
+				conn.leaseAddress(t, user, used.String())
+			}
+		})
+	}
+}
+
 // TestProbedAddresses checks that the server asks whether a device uses an
 // address before it offers it to a client for the first time, and only then:
 // it takes a while, and the client may use an address that it already has.
