@@ -181,9 +181,21 @@ func (s *Server) findInterface() error {
 	}
 	s.iface = *ifc
 
-	// the address of the server may also be assigned to the interface later
-	if _, err := iface.ContainsOn(s.Interface, s.IP); err == nil || s.hasAddress(s.IP) {
+	if s.hasAddress(s.IP) {
 		return nil
+	}
+
+	// The address of the server may also be assigned to the interface later.
+	// But no host has the address of a subnet, so if the network of the
+	// interface is larger, the subnet is a part of it that this host isn't on
+	if attached, err := iface.ContainsOn(s.Interface, s.IP); err == nil {
+		network, _, ok := subnetAddresses(s.Network)
+		attachedOnes, _ := attached.Mask.Size()
+		ones, _ := s.Network.Mask.Size()
+
+		if !ok || !s.IP.Equal(network) || attachedOnes >= ones {
+			return nil
+		}
 	}
 
 	// The address of a host is the server's own one. It may only be missing

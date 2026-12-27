@@ -251,6 +251,24 @@ func TestRelayedSubnetsOnly(t *testing.T) {
 	assert.ElementsMatch(t, []string{"10.88.0.0-16.db", "10.88.0.0-24.db", "10.99.0.0-24.db"}, files)
 }
 
+// TestRelayedPartOfNetwork checks that the server serves clients of relay
+// agents on a subnet that is a part of the larger network that this host is
+// on: an address of that network isn't one of this host.
+func TestRelayedPartOfNetwork(t *testing.T) {
+	useHostAddresses(t, net.IP{127, 0, 0, 1})
+
+	conns := startServers(t, "127.5.0.0/24 {\n\tinterface lo\n\tdatabase memory\n\trange 127.5.0.100 127.5.0.200\n}\n")
+	require.Len(t, conns, 1)
+	conn := conns["127.0.0.1"]
+	require.NotNil(t, conn, "the server must use the address of the interface")
+
+	discover, err := dhcpv4.NewDiscovery(net.HardwareAddr{0x00, 0xaa, 0xbb, 0xcc, 0xdd, 0x01}, dhcpv4.WithRelay(net.IP{127, 5, 0, 1}))
+	require.NoError(t, err)
+	offer := conn.exchange(t, discover)
+	assert.Equal(t, "127.5.0.100", offer.YourIPAddr.String())
+	assert.Equal(t, "127.0.0.1", offer.ServerIdentifier().String())
+}
+
 // TestRelayedSubnetWithoutInterface checks that the error for a subnet that
 // this host isn't on tells how to serve it.
 func TestRelayedSubnetWithoutInterface(t *testing.T) {
