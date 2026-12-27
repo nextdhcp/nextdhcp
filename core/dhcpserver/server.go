@@ -98,6 +98,11 @@ type Server struct {
 	stopping atomic.Bool    // set by stop, after which reading from conn fails
 	serveWg  sync.WaitGroup // the read loop
 	dhcpWg   sync.WaitGroup // requests being served
+
+	// serving is canceled by stop, which ends the checks whether devices use
+	// addresses, see checkContext. It's nil unless the server was started
+	serving    context.Context
+	endServing context.CancelFunc
 }
 
 // Provision resolves the subnet and the interface, opens the lease database
@@ -119,6 +124,9 @@ func (s *Server) Provision(ctx caddy.Context) error {
 
 	if !s.relayed {
 		s.ProbeAddress = func(ctx context.Context, ip net.IP, cli lease.Client) (bool, error) {
+			ctx, cancel := checkContext(ctx)
+			defer cancel()
+
 			return probeAddress(ctx, &s.iface, s.IP, ip, cli.HwAddr)
 		}
 	}
@@ -268,6 +276,7 @@ func (s *Server) start() error {
 	}
 	s.conn = conn
 	s.stopping.Store(false)
+	s.serving, s.endServing = context.WithCancel(context.Background())
 
 	s.serveWg.Add(1)
 	go func() {
@@ -323,6 +332,7 @@ func (s *Server) stop() error {
 
 	s.stopping.Store(true)
 	err := s.conn.Close()
+	s.endServing()
 	s.serveWg.Wait()
 	s.dhcpWg.Wait()
 	s.conn = nil
@@ -448,6 +458,9 @@ func (s *Server) serveDHCPv4(c net.PacketConn, payload []byte, addr net.Addr) er
 	cfg.logger.Debug().Msgf("-> %s from %s (%s)", msg.MessageType(), addr, msg.HostName())
 
 	ctx := context.Background()
+	if s.serving != nil {
+		ctx = context.WithValue(ctx, servingKey{}, s.serving)
+	}
 	ctx = lease.WithDatabase(ctx, cfg.Database)
 	ctx = WithPeer(ctx, addr)
 	ctx = log.AddRequestFields(ctx, msg)

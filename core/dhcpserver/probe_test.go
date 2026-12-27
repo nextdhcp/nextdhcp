@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/insomniacslk/dhcp/dhcpv4"
+	"github.com/nextdhcp/nextdhcp/core/dhcpserver"
 	"github.com/nextdhcp/nextdhcp/core/lease"
 	"github.com/nextdhcp/nextdhcp/core/log/logtest"
 	"github.com/stretchr/testify/assert"
@@ -237,6 +238,37 @@ func TestProbeCopies(t *testing.T) {
 		}
 	}
 	assert.Equal(t, asks(probeClient, "100", "101"), p.questions())
+}
+
+// TestStopEndsChecks checks that a server that stops doesn't wait until it
+// checked all addresses of a range, of which it finds each one to be used, for
+// example as a router answers for them (proxy ARP).
+func TestStopEndsChecks(t *testing.T) {
+	useProber(t, new(prober))
+
+	asked := make(chan struct{}, 1)
+	t.Cleanup(dhcpserver.SetProbeAddress(func(ctx context.Context, _ *net.Interface, _, _ net.IP, _ net.HardwareAddr) (bool, error) {
+		select {
+		case asked <- struct{}{}:
+		default:
+		}
+
+		select {
+		case <-ctx.Done():
+			return false, ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+			return true, nil
+		}
+	}, nil))
+
+	conn := newFakeConn()
+	app := startAppWithConn(t, servingDhcpfile, conn)
+	conn.send(t, message(t, dhcpv4.MessageTypeDiscover, probeClient), net.IPv4zero)
+	<-asked
+
+	start := time.Now()
+	require.NoError(t, app.Stop())
+	assert.Less(t, time.Since(start), time.Second)
 }
 
 // TestRelayedAddressProbed checks that the server pings the addresses of a

@@ -19,6 +19,31 @@ var (
 	pingAddress  = socket.ProbeICMP
 )
 
+// servingKey is the key of the context value with the context that is canceled
+// once the server that received the request stops, see checkContext.
+type servingKey struct{}
+
+// checkContext returns the context to check with whether a device uses an
+// address, for a request that is served with ctx. It's also canceled once the
+// server that received the request stops, whose response can't be sent anymore
+// then: a check takes a while, and the server waits for the requests it serves.
+// Only the check ends, as the request may still change the lease database.
+func checkContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(ctx)
+
+	serving, ok := ctx.Value(servingKey{}).(context.Context)
+	if !ok {
+		return ctx, cancel
+	}
+
+	stop := context.AfterFunc(serving, cancel)
+
+	return ctx, func() {
+		stop()
+		cancel()
+	}
+}
+
 // CheckUnused reports whether no device on the subnet but the client cli uses
 // ip, a new address that a handler reserved for cli to offer it. Servers
 // should check that before they offer it (RFC 2131, sections 2.2 and 3.1),
@@ -69,6 +94,9 @@ func (s *Server) CheckUnused(ctx context.Context, ip net.IP, cli lease.Client) b
 // answer to a ping doesn't tell which device sent it, so one of cli counts.
 func (s *Server) isUsed(ctx context.Context, ip net.IP, cli lease.Client) (bool, error) {
 	if s.ProbeAddress == nil {
+		ctx, cancel := checkContext(ctx)
+		defer cancel()
+
 		return pingAddress(ctx, ip)
 	}
 
