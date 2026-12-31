@@ -34,7 +34,7 @@ jobs:
           cache: false
 
       - name: golangci-lint
-        uses: golangci/golangci-lint-action@v9
+        uses: golangci/golangci-lint-action@v10
         with:
           # NOTE: Keep this in sync with the version in the Makefile
           version: v2.15.0
